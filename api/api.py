@@ -1,6 +1,7 @@
 """
 garmin-grafana-health-api: typed, statistics-aware queries over the
-InfluxDB database that garmin-grafana (garmin-fetch-data) writes.
+database that garmin-grafana (garmin-fetch-data) writes: InfluxDB 1.x or
+PostgreSQL. All database access goes through db.py.
 
 Every analysis compares you with your own history (personal baselines,
 Smallest Worthwhile Change, robust z-scores), not with population norms.
@@ -20,24 +21,16 @@ from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 import requests
-from fastapi import FastAPI, HTTPException, Query, Response
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-INFLUXDB_URL = os.environ.get("INFLUXDB_URL", "http://influxdb:8086")
-INFLUXDB_DB = os.environ.get("INFLUXDB_DB", "GarminStats")
-INFLUXDB_USER = os.environ.get("INFLUXDB_USER", "")
-INFLUXDB_PASSWORD = os.environ.get("INFLUXDB_PASSWORD", "")
+import db
+
 LOCAL_TZ = os.environ.get("HEALTH_METRICS_TZ", "UTC")
 
-# Base query-string params for every InfluxDB v1 HTTP call (db + optional
-# basic credentials, which garmin-grafana's default InfluxDB setup uses).
-INFLUX_PARAMS = {"db": INFLUXDB_DB}
-if INFLUXDB_USER:
-    INFLUX_PARAMS.update({"u": INFLUXDB_USER, "p": INFLUXDB_PASSWORD})
-
-# Which InfluxDB measurement each metric field lives in. These are the
-# measurement and field names garmin-grafana (garmin-fetch-data) writes.
+# Which measurement each metric field lives in (a table, on PostgreSQL). These
+# are the measurement and field names garmin-grafana (garmin-fetch-data) writes.
 MEASUREMENT_BY_METRIC = {
     "restingHeartRate": "DailyStats",
     "maxHeartRate": "DailyStats",
@@ -98,13 +91,18 @@ app = FastAPI(
     title="garmin-grafana Health API",
     version="0.1.0",
     description=(
-        "Personal-baseline wellness analytics over the InfluxDB database written by garmin-grafana. "
+        "Personal-baseline wellness analytics over the database written by garmin-grafana. "
         "Not a medical device; does not diagnose, treat or predict any condition."
     ),
     # operationId = the Python function name (e.g. get_health_readiness),
     # which keeps the MCP tool names generated from this spec short.
     generate_unique_id_function=lambda route: route.name,
 )
+
+
+@app.exception_handler(db.DatabaseError)
+def database_error_handler(_request: Request, exc: db.DatabaseError):
+    return JSONResponse(status_code=502, content={"detail": exc.detail})
 
 
 class DailyPoint(BaseModel):
@@ -160,50 +158,23 @@ def classify_resting_hr_range(latest_value: float, historical_min: float) -> Opt
     return None
 
 
-def query_influxdb(
+def query_daily(
     metric: str,
     measurement: str,
     days: int,
     offset_days: int = 0,
 ) -> list[DailyPoint]:
-    """offset_days shifts the whole window back in time - offset_days=0 is
-    "the last `days` days" (used by /health-metric, /health-summary).
+    """Daily means of one metric, oldest first, bucketed by local calendar
+    day. offset_days shifts the whole window back in time - offset_days=0
+    is "the last `days` days" (used by /health-metric, /health-summary).
     offset_days=days is "the `days`-day period immediately before that"
     (used by /health-trend to compare two equal-length consecutive
     periods)."""
-    tz_clause = "" if measurement in UTC_MIDNIGHT_MEASUREMENTS else f" tz('{LOCAL_TZ}')"
-    if offset_days > 0:
-        where_clause = f"time > now()-{days + offset_days}d AND time < now()-{offset_days}d"
-    else:
-        where_clause = f"time > now()-{days}d"
-
-    select_expr = f"mean({metric})"
-
-    query = (
-        f"SELECT {select_expr} FROM {measurement} "
-        f"WHERE {where_clause} GROUP BY time(1d) fill(null){tz_clause}"
-    )
-    try:
-        resp = requests.get(
-            f"{INFLUXDB_URL}/query",
-            params={**INFLUX_PARAMS, "q": query},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    if not series:
-        return []
-
-    points = []
-    for time_str, value in series[0]["values"]:
-        if value is None:
-            continue
-        points.append(DailyPoint(date=time_str[:10], value=round(value, 2)))
-    return points
+    bucket_tz = "UTC" if measurement in UTC_MIDNIGHT_MEASUREMENTS else LOCAL_TZ
+    return [
+        DailyPoint(date=day, value=round(value, 2))
+        for day, value in db.daily_mean(measurement, metric, days, offset_days, bucket_tz)
+    ]
 
 
 GAP_MIN_CONSECUTIVE_DAYS = 3
@@ -293,7 +264,7 @@ def build_health_metric_response(
     directly in-process for each of its key metrics, instead of making N
     separate HTTP round-trips to itself.
 
-    long_window_days is opt-in (default None = skipped, no extra InfluxDB
+    long_window_days is opt-in (default None = skipped, no extra database
     query) - when set, also computes the mean over a longer window (e.g. 60
     days) as a more stable "what's normal for me" baseline than the
     requested `days` window alone can offer. A short window's own mean is
@@ -302,15 +273,15 @@ def build_health_metric_response(
     a longer baseline distinguishes "this week differs from last week" from
     "this week differs from my broader normal.\""""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_influxdb(metric, measurement, days)
+    points = query_daily(metric, measurement, days)
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
 
     values = [p.value for p in points]
     mean_val = round(sum(values) / len(values), 2)
-    # points is ordered ascending by date (confirmed via InfluxDB's implicit
-    # time ordering) - Python's min/max keep the FIRST occurrence on ties,
+    # points is ordered ascending by date (db.daily_mean returns them oldest
+    # first) - Python's min/max keep the FIRST occurrence on ties,
     # so reverse first to make the MOST RECENT date win ties instead. This
     # matters: two days often tie on integer metrics like resting HR, and
     # different clients would otherwise report different dates for the same
@@ -325,7 +296,7 @@ def build_health_metric_response(
     long_window_mean: Optional[float] = None
     long_window_point_count: Optional[int] = None
     if long_window_days is not None and long_window_days > days:
-        long_window_points = query_influxdb(metric, measurement, long_window_days)
+        long_window_points = query_daily(metric, measurement, long_window_days)
         if long_window_points:
             long_window_mean = round(sum(p.value for p in long_window_points) / len(long_window_points), 2)
             long_window_point_count = len(long_window_points)
@@ -461,8 +432,8 @@ def get_health_trend(
         requested_period_days = period_days
         period_days = VO2_MAX_TREND_WINDOW_DAYS
 
-    current_points = query_influxdb(metric, measurement, period_days, offset_days=0)
-    previous_points = query_influxdb(metric, measurement, period_days, offset_days=period_days)
+    current_points = query_daily(metric, measurement, period_days, offset_days=0)
+    previous_points = query_daily(metric, measurement, period_days, offset_days=period_days)
 
     if not current_points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the current {period_days}-day period.")
@@ -630,7 +601,7 @@ def _corroborating(metric: str, recent_dates: list[str], days: int, direction: i
     RHR_DEVIATION_CORROBORATING_Z SD in the "worse" direction (+1 =
     higher is worse, -1 = lower is worse) on any of the recent dates. None
     when there isn't enough data to check (distinct from "checked, normal")."""
-    points = query_influxdb(metric, MEASUREMENT_BY_METRIC[metric], days)
+    points = query_daily(metric, MEASUREMENT_BY_METRIC[metric], days)
     baseline = _gapped_baseline(points, recent_dates[0])
     check_dates = set(recent_dates)
     if metric in PARTIAL_TODAY_METRICS:
@@ -680,7 +651,7 @@ def get_health_baseline_deviation():
     total_days_needed = (
         RHR_DEVIATION_BASELINE_DAYS + RHR_DEVIATION_BASELINE_GAP_DAYS + RHR_DEVIATION_PERSISTENCE_DAYS
     )
-    points = query_influxdb("restingHeartRate", measurement, total_days_needed)
+    points = query_daily("restingHeartRate", measurement, total_days_needed)
 
     if len(points) < RHR_DEVIATION_PERSISTENCE_DAYS + 2:
         raise HTTPException(
@@ -853,7 +824,7 @@ def get_health_drift():
         r_end = today - timedelta(days=shift_days)
         b_start = baseline_start - timedelta(days=shift_days)
         b_end = baseline_end - timedelta(days=shift_days)
-        points = query_influxdb(metric, MEASUREMENT_BY_METRIC[metric], total_days + shift_days)
+        points = query_daily(metric, MEASUREMENT_BY_METRIC[metric], total_days + shift_days)
         recent = [p.value for p in points if str(r_start) <= p.date <= str(r_end)]
         baseline = [p.value for p in points if str(b_start) <= p.date <= str(b_end)]
         if len(recent) < DRIFT_MIN_RECENT_POINTS or len(baseline) < DRIFT_MIN_BASELINE_POINTS:
@@ -931,7 +902,7 @@ def get_health_readiness():
         ("sleepScore", False, False),
     ):
         measurement = MEASUREMENT_BY_METRIC[metric]
-        points = query_influxdb(metric, measurement, READINESS_BASELINE_DAYS + 1)
+        points = query_daily(metric, measurement, READINESS_BASELINE_DAYS + 1)
         if not points:
             raise HTTPException(status_code=404, detail=f"No data found for {metric} - can't compute readiness without it.")
 
@@ -1089,8 +1060,8 @@ def get_health_correlation(
 
     measurement_a = MEASUREMENT_BY_METRIC[metric_a]
     measurement_b = MEASUREMENT_BY_METRIC[metric_b]
-    points_a = query_influxdb(metric_a, measurement_a, days)
-    points_b = query_influxdb(metric_b, measurement_b, days)
+    points_a = query_daily(metric_a, measurement_a, days)
+    points_b = query_daily(metric_b, measurement_b, days)
 
     if not points_a:
         raise HTTPException(status_code=404, detail=f"No data found for {metric_a} in the last {days} days.")
@@ -1222,7 +1193,7 @@ def get_health_outliers(
     meaningfully inflate a standard deviation, which would make a mean/SD
     z-score under-flag the very point it should catch."""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_influxdb(metric, measurement, days)
+    points = query_daily(metric, measurement, days)
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
@@ -1307,7 +1278,7 @@ def get_health_weekend_pattern(
     below that, a difference is as likely to be small-sample noise as a
     real pattern, so this 422s rather than reporting an unreliable split."""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_influxdb(metric, measurement, days)
+    points = query_daily(metric, measurement, days)
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
@@ -1414,10 +1385,9 @@ def _minutes_since_local_midnight(dt_utc: datetime) -> float:
     Uses zoneinfo with LOCAL_TZ explicitly, NOT bare .astimezone() - the
     container's system timezone is UTC regardless of HEALTH_METRICS_TZ, so
     .astimezone() with no argument is a no-op here, not a conversion to the
-    configured timezone. Every OTHER timezone-sensitive query in
-    this file uses tz('...') as an INFLUXQL clause (server-side conversion
-    by InfluxDB) rather than Python datetime conversion, which is why this
-    bug didn't already exist elsewhere - this is the first place doing
+    configured timezone. Every OTHER timezone-sensitive query leaves the
+    day bucketing to the database (db.daily_mean), which is why this bug
+    didn't already exist elsewhere - this is the first place doing
     timezone math in Python itself."""
     local_dt = dt_utc.astimezone(ZoneInfo(LOCAL_TZ))
     minutes = local_dt.hour * 60 + local_dt.minute
@@ -1433,22 +1403,11 @@ def _detect_sleep_sessions(days: int) -> list[tuple[datetime, datetime]]:
     SLEEP_SESSION_GAP_HOURS. Each session's first/last point are that
     session's sleep onset/wake time. Returns [] if no SleepIntraday data
     exists at all in the window (callers decide whether that's a 404)."""
-    query = (
-        f"SELECT SleepStageLevel FROM SleepIntraday WHERE SleepStageLevel >= 0 "
-        f"AND time > now()-{days}d ORDER BY time ASC"
-    )
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    if not series:
+    stage_points = db.series("SleepIntraday", "SleepStageLevel", since=timedelta(days=days), min_value=0)
+    if not stage_points:
         return []
 
-    points = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t, _ in series[0]["values"]]
+    points = [t for t, _ in stage_points]
 
     sessions: list[tuple[datetime, datetime]] = []
     session_start = points[0]
@@ -1559,7 +1518,7 @@ def get_health_threshold_count(
     matching how a person actually thinks about a personal goal or limit
     ("under 55bpm," "at least 7 hours"), not a statistical concept."""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_influxdb(metric, measurement, days)
+    points = query_daily(metric, measurement, days)
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
@@ -1634,7 +1593,7 @@ def get_health_active_rest_comparison(
     than a flat percent band. Requires at least
     ACTIVE_REST_MIN_DAYS_PER_GROUP distinct days in EACH group after
     applying the lag, or 422s."""
-    activity_points = query_influxdb("activeKilocalories", MEASUREMENT_BY_METRIC["activeKilocalories"], days)
+    activity_points = query_daily("activeKilocalories", MEASUREMENT_BY_METRIC["activeKilocalories"], days)
     if not activity_points:
         raise HTTPException(status_code=404, detail=f"No activeKilocalories data found in the last {days} days.")
 
@@ -1652,7 +1611,7 @@ def get_health_active_rest_comparison(
     # Query a slightly wider window than the activity data to make sure the
     # lag-shifted outcome dates (which can land after the activity window's
     # own end) are actually covered.
-    outcome_points = query_influxdb(outcome_metric, outcome_measurement, days + lag_days)
+    outcome_points = query_daily(outcome_metric, outcome_measurement, days + lag_days)
     if not outcome_points:
         raise HTTPException(status_code=404, detail=f"No data found for {outcome_metric} in the last {days} days.")
 
@@ -1708,7 +1667,7 @@ def get_health_active_rest_comparison(
 # WHEN sleep starts/ends (a scalar time-of-day), this measures the SHAPE of
 # the whole 24h activity pattern - two days with identical total steps can
 # have very different fragmentation/consistency. Uses StepsIntraday
-# directly (15-min resolution) rather than query_influxdb()'s daily GROUP BY time(1d),
+# directly (15-min resolution) rather than query_daily()'s daily GROUP BY time(1d),
 # since this needs the intraday shape, not a daily total.
 #
 # Formulas verified against the actual R source (not just prose
@@ -1750,28 +1709,15 @@ def get_health_circadian_rhythm(
     least CIRCADIAN_RHYTHM_MIN_DAYS full calendar days of StepsIntraday
     data, or 422s - IS specifically is undefined/meaningless with only one
     day of data (see Van Someren et al.)."""
-    query = (
-        f"SELECT StepsCount FROM StepsIntraday WHERE time > now()-{days}d ORDER BY time ASC"
-    )
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    if not series:
+    step_points = db.series("StepsIntraday", "StepsCount", since=timedelta(days=days))
+    if not step_points:
         raise HTTPException(status_code=404, detail=f"No StepsIntraday data found in the last {days} days.")
 
     # Bucket raw 15-min points into hourly sums (steps accumulated that
     # hour), keyed by the full hour timestamp (for the pooled IS/IV series)
     # AND separately by (date, hour-of-day) for RA's per-day M10/L5.
     hourly_by_timestamp: dict[datetime, float] = {}
-    for time_str, steps in series[0]["values"]:
-        if steps is None:
-            continue
-        dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
+    for dt, steps in step_points:
         hour_bucket = dt.replace(minute=0, second=0, microsecond=0)
         hourly_by_timestamp[hour_bucket] = hourly_by_timestamp.get(hour_bucket, 0.0) + steps
 
@@ -1899,21 +1845,9 @@ def get_health_body_battery_cycle(
     if not sessions:
         raise HTTPException(status_code=404, detail=f"No SleepIntraday stage data found in the last {days} days.")
 
-    query = f"SELECT BodyBatteryLevel FROM BodyBatteryIntraday WHERE time > now()-{days + 1}d ORDER BY time ASC"
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    if not series:
+    bb_points = db.series("BodyBatteryIntraday", "BodyBatteryLevel", since=timedelta(days=days + 1))
+    if not bb_points:
         raise HTTPException(status_code=404, detail=f"No BodyBatteryIntraday data found in the last {days} days.")
-
-    bb_points = [
-        (datetime.fromisoformat(t.replace("Z", "+00:00")), v) for t, v in series[0]["values"] if v is not None
-    ]
 
     def _closest_value(target: datetime) -> Optional[float]:
         # BodyBatteryIntraday samples every ~3 min - a real match should
@@ -1974,7 +1908,7 @@ def get_health_body_battery_cycle(
 
 
 # Heart Rate Recovery (HRR). garmin-fetch-data parses recorded-activity FIT
-# files into InfluxDB's ActivityGPS measurement at whatever resolution the
+# files into the ActivityGPS measurement at whatever resolution the
 # watch recorded (typically 1-second HR). HR recovery after peak exertion
 # is a widely used fitness marker in exercise science (e.g. Cole et al.
 # 1999, NEJM). This reports the measured drop as a fitness trend for the
@@ -2014,62 +1948,25 @@ def get_health_heart_rate_recovery(
 ):
     """Computes heart rate recovery from peak HR to the lowest HR reached
     before the recorded activity ends, using real per-second HeartRate
-    data from InfluxDB's ActivityGPS measurement (populated by
+    data from the ActivityGPS measurement (populated by
     garmin-fetch-data's FIT file parsing for recorded activities). See the
     module comment above for why this reports the ACTUAL recovery window
     captured (which may be less than 60s) rather than assuming a fixed
     window. 404s if no ActivityGPS data exists at all, or for the
     requested activity_id specifically."""
     if activity_id:
-        id_query = f"SHOW TAG VALUES FROM ActivityGPS WITH KEY = \"ActivityID\" WHERE \"ActivityID\" = '{activity_id}'"
-    else:
-        id_query = "SHOW TAG VALUES FROM ActivityGPS WITH KEY = \"ActivityID\""
-
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": id_query}, timeout=15)
-        resp.raise_for_status()
-        id_data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    id_series = id_data.get("results", [{}])[0].get("series")
-    if not id_series:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No ActivityGPS data found{f' for activity_id={activity_id}' if activity_id else ''}.",
-        )
-    activity_ids = [v for _, v in id_series[0]["values"]]
-
-    if activity_id:
+        if not db.tag_value_exists("ActivityGPS", "ActivityID", activity_id):
+            raise HTTPException(status_code=404, detail=f"No ActivityGPS data found for activity_id={activity_id}.")
         target_id = activity_id
     else:
-        # No explicit ordering info in SHOW TAG VALUES - find whichever
-        # activity has the most recent timestamp directly.
-        latest_ts = None
-        target_id = activity_ids[0]
-        for aid in activity_ids:
-            ts_query = f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{aid}' ORDER BY time DESC LIMIT 1"
-            ts_resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": ts_query}, timeout=15)
-            ts_series = ts_resp.json().get("results", [{}])[0].get("series")
-            if ts_series:
-                ts = datetime.fromisoformat(ts_series[0]["values"][0][0].replace("Z", "+00:00"))
-                if latest_ts is None or ts > latest_ts:
-                    latest_ts = ts
-                    target_id = aid
+        # The activity whose last heart-rate point is the most recent.
+        target_id = db.latest_tag_value("ActivityGPS", "HeartRate", "ActivityID")
+        if target_id is None:
+            raise HTTPException(status_code=404, detail="No ActivityGPS data found.")
 
-    hr_query = f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{target_id}' ORDER BY time ASC"
-    hr_resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": hr_query}, timeout=15)
-    hr_series = hr_resp.json().get("results", [{}])[0].get("series")
-    if not hr_series:
-        raise HTTPException(status_code=404, detail=f"No HeartRate data found for activity_id={target_id}.")
-
-    points = [
-        (datetime.fromisoformat(t.replace("Z", "+00:00")), v)
-        for t, v in hr_series[0]["values"]
-        if v is not None
-    ]
+    points = db.series("ActivityGPS", "HeartRate", tag=("ActivityID", target_id))
     if not points:
-        raise HTTPException(status_code=404, detail=f"No valid HeartRate readings for activity_id={target_id}.")
+        raise HTTPException(status_code=404, detail=f"No HeartRate data found for activity_id={target_id}.")
 
     peak_time, peak_hr = max(points, key=lambda p: p[1])
     tail = [(t, v) for t, v in points if t >= peak_time]
@@ -2130,7 +2027,7 @@ def get_health_metric(
     Baseline: none (descriptive). n: `point_count` (`long_window_point_count`).
 
     Query a health metric over a date range. Returns real min/max/mean/latest
-    values with dates from InfluxDB - not a paraphrase of a document. Also
+    values with dates from the database - not a paraphrase of a document. Also
     flags staleness (data older than expected) and sparsity (fewer points
     than expected for this measurement's normal cadence) so a stale/thin
     result isn't reported with false confidence."""
@@ -2204,20 +2101,13 @@ class AnnotationsListResponse(BaseModel):
     annotations: list[dict]
 
 
-def escape_influx_string_field(value: str) -> str:
-    """Line-protocol string field values need backslash and double-quote
-    escaping - unescaped user text like 'started "keto" diet' would
-    otherwise silently truncate or corrupt the write."""
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
 @app.post("/annotation", response_model=AnnotationResponse)
 def create_annotation(req: AnnotationRequest):
     """Log an intervention/context annotation ("started medication X",
-    "travel week", "changed sleep schedule") into InfluxDB's
-    HealthAnnotations measurement. Without these markers, n-of-1 trend data
-    can't separate an intervention effect from drift. Written to InfluxDB
-    (not a local file) so Grafana can draw them as vertical annotation
+    "travel week", "changed sleep schedule") into the database's
+    HealthAnnotations measurement (a table, on PostgreSQL). Without these
+    markers, n-of-1 trend data can't separate an intervention effect from
+    drift. Written to the database (not a local file) so Grafana can draw them as vertical annotation
     lines across every chart (add an annotation query on HealthAnnotations)."""
     text = req.text.strip()
     if not text:
@@ -2243,12 +2133,7 @@ def create_annotation(req: AnnotationRequest):
         # a second one would silently overwrite the first. A sub-second
         # offset keeps them distinct and still on that day.
         ts_ns += time.time_ns() % 1_000_000_000
-    line = f'HealthAnnotations text="{escape_influx_string_field(text)}" {ts_ns}'
-    try:
-        resp = requests.post(f"{INFLUXDB_URL}/write", params={**INFLUX_PARAMS}, data=line, timeout=15)
-        resp.raise_for_status()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB write failed: {e}")
+    db.write_annotation(ts_ns, text)
 
     return AnnotationResponse(success=True, text=text, timestamp=ts.isoformat())
 
@@ -2258,19 +2143,10 @@ def list_annotations(
     days: int = Query(30, gt=0, le=730, description="How many days back to list annotations"),
 ):
     """List intervention/context annotations logged in the last N days."""
-    query = f"SELECT text FROM HealthAnnotations WHERE time > now()-{days}d"
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    annotations = []
-    if series:
-        for time_str, text in series[0]["values"]:
-            annotations.append({"timestamp": time_str, "date": time_str[:10], "text": text})
+    annotations = [
+        {"timestamp": time_str, "date": time_str[:10], "text": text}
+        for time_str, text in db.list_annotations(timedelta(days=days))
+    ]
 
     return AnnotationsListResponse(days=days, annotations=annotations)
 
@@ -2319,13 +2195,13 @@ def _daily_table_markdown(days: int) -> str:
     """One row per calendar day, one column per DATA_SUMMARY_METRICS entry
     - the "raw daily tables" part of the export, distinct from the
     aggregated trend/outlier summary below it. Built from independent
-    per-metric InfluxDB queries (same as build_health_metric_response),
+    per-metric database queries (same as build_health_metric_response),
     then pivoted date-major so a reader can scan a single day's row
     across all metrics rather than one metric's column across all days."""
     by_date: dict[str, dict[str, float]] = {}
     for metric, _, _ in DATA_SUMMARY_METRICS:
         measurement = MEASUREMENT_BY_METRIC[metric]
-        for point in query_influxdb(metric, measurement, days):
+        for point in query_daily(metric, measurement, days):
             by_date.setdefault(point.date, {})[metric] = point.value
 
     if not by_date:
@@ -2533,60 +2409,19 @@ def get_health_was_active_recently(
     would for mental stress - Garmin's own daily summary already splits
     'activity stress' from 'rest stress' for exactly this reason, but the
     live stress sensor doesn't make that distinction."""
-    # Step 1: does any ActivityID have a point inside the lookback window
-    # at all? count() is enough for this existence check - no need for
-    # real timestamps yet.
-    existence_query = (
-        f"SELECT count(HeartRate) FROM ActivityGPS "
-        f"WHERE time > now()-{minutes_back}m GROUP BY \"ActivityID\""
+    # Step 1: does any ActivityID have a point inside the lookback window?
+    activity_id = db.first_tag_value_since(
+        "ActivityGPS", "HeartRate", "ActivityID", timedelta(minutes=minutes_back)
     )
-    try:
-        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": existence_query}, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    series = data.get("results", [{}])[0].get("series")
-    if not series:
+    if activity_id is None:
         return ActiveRecentlyResponse(was_active_recently=False, lookback_minutes=minutes_back)
 
-    activity_id = series[0]["tags"]["ActivityID"]
-
-    # Step 2: get the REAL first/last point timestamps for that activity's
-    # ENTIRE recording (not just the portion inside the lookback window) -
-    # bare first()/last() without a GROUP BY time() bucket return the
-    # query's own execution time in the `time` column, not a real data
-    # timestamp (first(HeartRate)/last(HeartRate) without ORDER BY/LIMIT
-    # returns the same meaningless timestamp for both). ORDER BY
-    # time ASC/DESC LIMIT 1 is the correct way to get one real boundary
-    # point's actual timestamp.
-    try:
-        start_resp = requests.get(
-            f"{INFLUXDB_URL}/query",
-            params={
-                **INFLUX_PARAMS,
-                "q": f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{activity_id}' ORDER BY time ASC LIMIT 1",
-            },
-            timeout=15,
-        )
-        start_resp.raise_for_status()
-        end_resp = requests.get(
-            f"{INFLUXDB_URL}/query",
-            params={
-                **INFLUX_PARAMS,
-                "q": f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{activity_id}' ORDER BY time DESC LIMIT 1",
-            },
-            timeout=15,
-        )
-        end_resp.raise_for_status()
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
-
-    start_series = start_resp.json()["results"][0].get("series")
-    end_series = end_resp.json()["results"][0].get("series")
-    activity_start = start_series[0]["values"][0][0] if start_series else None
-    activity_end = end_series[0]["values"][0][0] if end_series else None
+    # Step 2: the real first/last point timestamps of that activity's
+    # ENTIRE recording, not just the portion inside the lookback window.
+    first = db.series("ActivityGPS", "HeartRate", tag=("ActivityID", activity_id), limit=1)
+    last = db.series("ActivityGPS", "HeartRate", tag=("ActivityID", activity_id), descending=True, limit=1)
+    activity_start = db.format_time(first[0][0]) if first else None
+    activity_end = db.format_time(last[0][0]) if last else None
 
     return ActiveRecentlyResponse(
         was_active_recently=True,

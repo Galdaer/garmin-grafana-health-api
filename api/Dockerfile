@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY api.py .
+COPY api.py db.py ./
 
 EXPOSE 8011
 HEALTHCHECK --interval=30s --timeout=5s CMD curl -fs http://localhost:8011/health || exit 1

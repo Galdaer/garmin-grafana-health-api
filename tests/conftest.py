@@ -1,4 +1,4 @@
-"""Shared helpers for loading api/api.py without their
+"""Shared helpers for loading api/api.py (and the db.py it imports) without their
 third-party dependencies installed (CI runners don't have fastapi/pydantic/
 requests). Install minimal stand-ins into sys.modules BEFORE
 importlib-loading the service module, so module-level imports and
@@ -53,6 +53,7 @@ class _StubApp:
     delete = _decorator
     put = _decorator
     on_event = _decorator
+    exception_handler = _decorator
 
 
 def _install_stubs():
@@ -63,6 +64,7 @@ def _install_stubs():
     # Response / fastapi.responses are imported for the PDF and plain-text
     # exports; without stubs the whole test module would fail to import.
     fastapi_stub.Response = _StubBaseModel  # type: ignore[attr-defined]
+    fastapi_stub.Request = _StubBaseModel  # type: ignore[attr-defined]
     sys.modules.setdefault("fastapi", fastapi_stub)
     responses_stub = types.ModuleType("fastapi.responses")
     responses_stub.PlainTextResponse = _StubBaseModel  # type: ignore[attr-defined]
@@ -90,6 +92,10 @@ def _install_stubs():
 def load_api_module():
     """importlib-load api/api.py with third-party stubs installed first."""
     _install_stubs()
+    # api.py imports its sibling db.py by name.
+    api_dir = str(REPO_ROOT / "api")
+    if api_dir not in sys.path:
+        sys.path.insert(0, api_dir)
     module_name = "garmin_grafana_health_api"
     if module_name in sys.modules:
         return sys.modules[module_name]

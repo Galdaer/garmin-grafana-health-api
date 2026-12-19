@@ -145,7 +145,7 @@ class TestAssessDataQuality:
 
 
 class TestHealthTrendSWC:
-    """Direct calls to the endpoint function with query_influxdb
+    """Direct calls to the endpoint function with query_daily
     monkeypatched - FastAPI Query defaults are bypassed by explicit args."""
 
     def _patch(self, monkeypatch, current_values, previous_values):
@@ -157,7 +157,7 @@ class TestHealthTrendSWC:
         def fake_query(metric, measurement, days, offset_days=0):
             return previous if offset_days > 0 else current
 
-        monkeypatch.setattr(api, "query_influxdb", fake_query)
+        monkeypatch.setattr(api, "query_daily", fake_query)
 
     def test_hrv_log_transform_reports_raw_units_swc(self, monkeypatch):
         # THE bug this session: the HRV branch reported log-space SD (~0.09)
@@ -203,7 +203,7 @@ class TestHealthOutliersEndpoint:
         def fake_query(metric, measurement, days, offset_days=0):
             return points
 
-        monkeypatch.setattr(api, "query_influxdb", fake_query)
+        monkeypatch.setattr(api, "query_daily", fake_query)
 
     def test_real_window_flags_exactly_one(self, monkeypatch):
         self._patch(monkeypatch, STRESS_14D)
@@ -233,7 +233,7 @@ class TestHealthCorrelationEndpoint:
             source = values_a if metric == "sleepScore" else values_b
             return _points(sorted(source.items()))
 
-        monkeypatch.setattr(api, "query_influxdb", fake_query)
+        monkeypatch.setattr(api, "query_daily", fake_query)
 
     def test_identical_metrics_422(self):
         with pytest.raises(Exception) as exc_info:
@@ -270,9 +270,9 @@ class TestHealthCorrelationEndpoint:
 
 class TestAnnotations:
     def test_escape_influx_string_field(self):
-        assert api.escape_influx_string_field('say "hi"') == 'say \\"hi\\"'
-        assert api.escape_influx_string_field("back\\slash") == "back\\\\slash"
-        assert api.escape_influx_string_field("plain") == "plain"
+        assert api.db.escape_influx_string_field('say "hi"') == 'say \\"hi\\"'
+        assert api.db.escape_influx_string_field("back\\slash") == "back\\\\slash"
+        assert api.db.escape_influx_string_field("plain") == "plain"
 
     def test_empty_text_422(self):
         with pytest.raises(Exception) as exc_info:
@@ -355,7 +355,7 @@ class TestTieBreaking:
         def fake_query(metric, measurement, days, offset_days=0):
             return points
 
-        monkeypatch.setattr(api, "query_influxdb", fake_query)
+        monkeypatch.setattr(api, "query_daily", fake_query)
         r = api.build_health_metric_response("restingHeartRate", 9)
         assert r.max.value == 53.0
         assert r.max.date == dates[4]  # most recent tied date, not dates[0]
@@ -373,7 +373,7 @@ class TestBaselineDeviationGappedBaseline:
         dates = _recent_dates(44)
         values = [50.0 + (i % 3) for i in range(28)] + [50.0 + i for i in range(14)] + [60.0, 61.0]
         pts = _points(list(zip(dates, values)))
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
         r = api.get_health_baseline_deviation()
         # The 14-day ramp is excluded from the baseline, so the last 2 days
         # stand out; an adjacent baseline would have absorbed the ramp.
@@ -395,7 +395,7 @@ class TestDrift:
             "totalSteps": series(8000.0, 9000.0),         # up = better
             "averageRespirationValue": series(12.0, 12.5),
         }
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: data[m])
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: data[m])
         r = api.get_health_drift()
         by = {s.metric: s.direction for s in r.signals}
         assert by["restingHeartRate"] == "worse"
@@ -407,7 +407,7 @@ class TestDrift:
     def test_insufficient_baseline(self, monkeypatch):
         dates = _recent_dates(10)
         pts = _points([(d, 50.0) for d in dates])
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
         r = api.get_health_drift()
         assert all(s.direction == "insufficient_data" for s in r.signals)
         assert r.multi_signal_worsening is False
@@ -420,7 +420,7 @@ class TestPartialTodaySteps:
         flat = _points([(d, 50.0 + (i % 2)) for i, d in enumerate(dates)])
         data = {m: flat for m in api.DRIFT_SIGNALS}
         data["totalSteps"] = _points(list(zip(dates, steps)))
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: data[m])
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: data[m])
         r = api.get_health_drift()
         s = next(x for x in r.signals if x.metric == "totalSteps")
         assert s.direction == "stable"  # would be "worse" if today's 600 were counted
@@ -430,7 +430,7 @@ class TestPartialTodaySteps:
         dates = _recent_dates(44)
         steps = [8000.0 + (i % 2) * 400 for i in range(43)] + [600.0]
         pts = _points(list(zip(dates, steps)))
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
         assert api._corroborating("totalSteps", dates[-2:], 44, -1) is False
 
 
@@ -442,7 +442,7 @@ class TestReadiness:
             "avgOvernightHrv": _points([(d, 50.0 + (i % 5)) for i, d in enumerate(dates)]),
             "sleepScore": _points([(d, 70.0 + (i % 4)) for i, d in enumerate(dates)]),
         }
-        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: series[m])
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: series[m])
         r = api.get_health_readiness()
         assert r.hrv_weight == 0.5
         expected = (r.resting_hr_z_score + r.sleep_score_z_score + 0.5 * r.hrv_z_score) / 2.5

@@ -1,0 +1,375 @@
+"""
+Database access for garmin-grafana-health-api.
+
+garmin-grafana can store its data in InfluxDB 1.x (the default) or in
+PostgreSQL (DATABASE_BACKEND=postgres). Both hold the same measurements
+with the same field and tag names: in PostgreSQL each measurement is a
+table with a `time` timestamptz column, one text column per tag and one
+column per field. Every query the API needs is one of the functions below,
+so the analysis code never sees which database is underneath.
+
+Missing data looks the same on both: a measurement or field that doesn't
+exist yet returns an empty result, never an error. Anything else that goes
+wrong raises DatabaseError, which the API turns into a 502.
+
+InfluxDB 3 is not supported: its open-source edition only answers queries
+over the last 72 hours, and every analysis here needs weeks of history.
+"""
+
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import requests
+
+DATABASE_BACKEND = os.environ.get("DATABASE_BACKEND", "influxdb").strip().lower()
+if DATABASE_BACKEND not in ("influxdb", "postgres"):
+    raise RuntimeError(f"DATABASE_BACKEND must be 'influxdb' or 'postgres', not '{DATABASE_BACKEND}'")
+
+QUERY_TIMEOUT_SECONDS = 15
+
+INFLUXDB_URL = os.environ.get("INFLUXDB_URL", "http://influxdb:8086")
+INFLUXDB_DB = os.environ.get("INFLUXDB_DB", "GarminStats")
+INFLUXDB_USER = os.environ.get("INFLUXDB_USER", "")
+INFLUXDB_PASSWORD = os.environ.get("INFLUXDB_PASSWORD", "")
+
+# Same variable names and defaults as garmin-grafana's own PostgreSQL backend,
+# so the values can be copied straight from its compose file.
+POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "postgres")
+POSTGRES_PORT = int(os.environ.get("POSTGRES_PORT", "5432"))
+POSTGRES_USER = os.environ.get("POSTGRES_USER", "garmin")
+POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "")
+POSTGRES_DATABASE = os.environ.get("POSTGRES_DATABASE", "garmin_stats")
+POSTGRES_SSLMODE = os.environ.get("POSTGRES_SSLMODE", "prefer")
+
+ANNOTATIONS_MEASUREMENT = "HealthAnnotations"
+
+
+class DatabaseError(Exception):
+    """The database couldn't be reached or rejected a query. status_code
+    lets callers (and tests) treat it like an HTTP 502."""
+
+    status_code = 502
+
+    def __init__(self, action: str, error: Exception):
+        backend = "PostgreSQL" if DATABASE_BACKEND == "postgres" else "InfluxDB"
+        super().__init__(f"{backend} {action} failed: {error}")
+        self.detail = str(self)
+
+
+def format_time(dt: datetime) -> str:
+    """RFC 3339 in UTC with a trailing Z, the form InfluxDB returns."""
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------------------
+# InfluxDB 1.x
+# ---------------------------------------------------------------------------
+
+_INFLUX_PARAMS = {"db": INFLUXDB_DB}
+if INFLUXDB_USER:
+    _INFLUX_PARAMS.update({"u": INFLUXDB_USER, "p": INFLUXDB_PASSWORD})
+
+
+def _influx_ident(name: str) -> str:
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _influx_string(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _influx_duration(span: timedelta) -> str:
+    return f"{int(span.total_seconds())}s"
+
+
+def _parse_influx_time(value: str) -> datetime:
+    # InfluxDB can return up to nine fractional digits; datetime keeps six.
+    value = value.replace("Z", "+00:00")
+    if "." in value:
+        head, rest = value.split(".", 1)
+        digits = rest[: len(rest) - 6]  # strip the "+00:00" offset
+        value = f"{head}.{digits[:6].ljust(6, '0')}+00:00"
+    return datetime.fromisoformat(value)
+
+
+def _influx_series(query: str) -> Optional[list]:
+    try:
+        resp = requests.get(
+            f"{INFLUXDB_URL}/query",
+            params={**_INFLUX_PARAMS, "q": query},
+            timeout=QUERY_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise DatabaseError("query", e)
+    return data.get("results", [{}])[0].get("series")
+
+
+def escape_influx_string_field(value: str) -> str:
+    """Line-protocol string field values need backslash and double-quote
+    escaping - unescaped user text like 'started "keto" diet' would
+    otherwise silently truncate or corrupt the write."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+class _InfluxBackend:
+    def daily_mean(self, measurement, field, days, offset_days, bucket_tz):
+        if offset_days > 0:
+            where = f"time > now()-{days + offset_days}d AND time < now()-{offset_days}d"
+        else:
+            where = f"time > now()-{days}d"
+        # GROUP BY time(1d) buckets in UTC unless tz() is given. Values
+        # stored at a literal UTC midnight are bucketed in UTC on purpose.
+        tz_clause = "" if bucket_tz == "UTC" else f" tz({_influx_string(bucket_tz)})"
+        series = _influx_series(
+            f"SELECT mean({_influx_ident(field)}) FROM {_influx_ident(measurement)} "
+            f"WHERE {where} GROUP BY time(1d) fill(null){tz_clause}"
+        )
+        if not series:
+            return []
+        # With tz() the bucket timestamps carry the local offset, so the
+        # first ten characters are the local calendar date.
+        return [(t[:10], v) for t, v in series[0]["values"] if v is not None]
+
+    def series(self, measurement, field, since=None, min_value=None, tag=None, descending=False, limit=None):
+        conditions = []
+        if since is not None:
+            conditions.append(f"time > now()-{_influx_duration(since)}")
+        if min_value is not None:
+            conditions.append(f"{_influx_ident(field)} >= {min_value}")
+        if tag is not None:
+            conditions.append(f"{_influx_ident(tag[0])} = {_influx_string(tag[1])}")
+        query = f"SELECT {_influx_ident(field)} FROM {_influx_ident(measurement)}"
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += f" ORDER BY time {'DESC' if descending else 'ASC'}"
+        if limit is not None:
+            query += f" LIMIT {int(limit)}"
+        series = _influx_series(query)
+        if not series:
+            return []
+        return [(_parse_influx_time(t), v) for t, v in series[0]["values"] if v is not None]
+
+    def tag_value_exists(self, measurement, tag, value):
+        series = _influx_series(
+            f"SHOW TAG VALUES FROM {_influx_ident(measurement)} WITH KEY = {_influx_ident(tag)} "
+            f"WHERE {_influx_ident(tag)} = {_influx_string(value)}"
+        )
+        return bool(series)
+
+    def latest_tag_value(self, measurement, field, tag):
+        series = _influx_series(
+            f"SELECT {_influx_ident(field)}, {_influx_ident(tag)} FROM {_influx_ident(measurement)} "
+            f"ORDER BY time DESC LIMIT 1"
+        )
+        if not series:
+            return None
+        columns = series[0]["columns"]
+        return series[0]["values"][0][columns.index(tag)]
+
+    def first_tag_value_since(self, measurement, field, tag, since):
+        # InfluxDB returns GROUP BY tag series sorted by tag value.
+        series = _influx_series(
+            f"SELECT count({_influx_ident(field)}) FROM {_influx_ident(measurement)} "
+            f"WHERE time > now()-{_influx_duration(since)} GROUP BY {_influx_ident(tag)}"
+        )
+        if not series:
+            return None
+        return series[0]["tags"][tag]
+
+    def write_annotation(self, ts_ns, text):
+        line = f'{ANNOTATIONS_MEASUREMENT} text="{escape_influx_string_field(text)}" {ts_ns}'
+        try:
+            resp = requests.post(
+                f"{INFLUXDB_URL}/write", params=_INFLUX_PARAMS, data=line, timeout=QUERY_TIMEOUT_SECONDS
+            )
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            raise DatabaseError("write", e)
+
+    def list_annotations(self, since):
+        series = _influx_series(
+            f"SELECT text FROM {ANNOTATIONS_MEASUREMENT} WHERE time > now()-{_influx_duration(since)}"
+        )
+        if not series:
+            return []
+        return [(t, text) for t, text in series[0]["values"]]
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL (garmin-grafana's DATABASE_BACKEND=postgres)
+# ---------------------------------------------------------------------------
+
+
+class _PostgresBackend:
+    def __init__(self):
+        # Imported here so InfluxDB users (and the unit tests) don't need it.
+        import psycopg
+        from psycopg import sql
+
+        self.psycopg = psycopg
+        self.sql = sql
+
+    def _run(self, query, params=(), action="query"):
+        """Runs one statement on a fresh autocommit connection and returns
+        its rows. For a query, a missing table or column means no data has
+        been written there yet, which InfluxDB reports as an empty result
+        too. For a write it's an error: nothing would have been stored."""
+        psycopg = self.psycopg
+        try:
+            with psycopg.connect(
+                host=POSTGRES_HOST,
+                port=POSTGRES_PORT,
+                user=POSTGRES_USER,
+                password=POSTGRES_PASSWORD,
+                dbname=POSTGRES_DATABASE,
+                sslmode=POSTGRES_SSLMODE,
+                connect_timeout=QUERY_TIMEOUT_SECONDS,
+                autocommit=True,
+                # UTC session so timestamps come back unshifted; the
+                # statement timeout matches the InfluxDB HTTP timeout.
+                options=f"-c TimeZone=UTC -c statement_timeout={QUERY_TIMEOUT_SECONDS * 1000}",
+            ) as conn:
+                cur = conn.execute(query, params)
+                return cur.fetchall() if cur.description else []
+        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as e:
+            if action != "query":
+                raise DatabaseError(action, e)
+            return []
+        except psycopg.Error as e:
+            raise DatabaseError(action, e)
+
+    def daily_mean(self, measurement, field, days, offset_days, bucket_tz):
+        sql = self.sql
+        where = [sql.SQL("{} IS NOT NULL").format(sql.Identifier(field)), sql.SQL("time > now() - %(start)s")]
+        params = {"tz": bucket_tz, "start": timedelta(days=days + offset_days)}
+        if offset_days > 0:
+            where.append(sql.SQL("time < now() - %(end)s"))
+            params["end"] = timedelta(days=offset_days)
+        query = sql.SQL(
+            "SELECT to_char(date_trunc('day', time AT TIME ZONE %(tz)s), 'YYYY-MM-DD') AS day, "
+            "avg({field})::float8 FROM {table} WHERE {where} GROUP BY day ORDER BY day"
+        ).format(field=sql.Identifier(field), table=sql.Identifier(measurement), where=sql.SQL(" AND ").join(where))
+        return [(day, value) for day, value in self._run(query, params) if value is not None]
+
+    def series(self, measurement, field, since=None, min_value=None, tag=None, descending=False, limit=None):
+        sql = self.sql
+        where = [sql.SQL("{} IS NOT NULL").format(sql.Identifier(field))]
+        params: list = []
+        if since is not None:
+            where.append(sql.SQL("time > now() - %s"))
+            params.append(since)
+        if min_value is not None:
+            where.append(sql.SQL("{} >= %s").format(sql.Identifier(field)))
+            params.append(min_value)
+        if tag is not None:
+            where.append(sql.SQL("{} = %s").format(sql.Identifier(tag[0])))
+            params.append(tag[1])
+        query = sql.SQL("SELECT time, {field} FROM {table} WHERE {where} ORDER BY time {order}").format(
+            field=sql.Identifier(field),
+            table=sql.Identifier(measurement),
+            where=sql.SQL(" AND ").join(where),
+            order=sql.SQL("DESC" if descending else "ASC"),
+        )
+        if limit is not None:
+            query = query + sql.SQL(" LIMIT %s")
+            params.append(int(limit))
+        return [(t, float(v)) for t, v in self._run(query, params)]
+
+    def tag_value_exists(self, measurement, tag, value):
+        sql = self.sql
+        query = sql.SQL("SELECT 1 FROM {} WHERE {} = %s LIMIT 1").format(
+            sql.Identifier(measurement), sql.Identifier(tag)
+        )
+        return bool(self._run(query, (value,)))
+
+    def latest_tag_value(self, measurement, field, tag):
+        sql = self.sql
+        query = sql.SQL("SELECT {tag} FROM {table} WHERE {field} IS NOT NULL ORDER BY time DESC LIMIT 1").format(
+            tag=sql.Identifier(tag), table=sql.Identifier(measurement), field=sql.Identifier(field)
+        )
+        rows = self._run(query)
+        return rows[0][0] if rows else None
+
+    def first_tag_value_since(self, measurement, field, tag, since):
+        sql = self.sql
+        query = sql.SQL(
+            "SELECT {tag} FROM {table} WHERE {field} IS NOT NULL AND time > now() - %s "
+            "GROUP BY {tag} ORDER BY {tag} LIMIT 1"
+        ).format(tag=sql.Identifier(tag), table=sql.Identifier(measurement), field=sql.Identifier(field))
+        rows = self._run(query, (since,))
+        return rows[0][0] if rows else None
+
+    def write_annotation(self, ts_ns, text):
+        sql = self.sql
+        table = sql.Identifier(ANNOTATIONS_MEASUREMENT)
+        # garmin-grafana creates its tables on first write; this one is ours.
+        self._run(
+            sql.SQL("CREATE TABLE IF NOT EXISTS {} (time timestamptz NOT NULL, text text)").format(table),
+            action="write",
+        )
+        ts = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ts_ns // 1000)
+        self._run(sql.SQL("INSERT INTO {} (time, text) VALUES (%s, %s)").format(table), (ts, text), action="write")
+
+    def list_annotations(self, since):
+        sql = self.sql
+        query = sql.SQL("SELECT time, text FROM {} WHERE time > now() - %s ORDER BY time").format(
+            sql.Identifier(ANNOTATIONS_MEASUREMENT)
+        )
+        return [(format_time(t), text) for t, text in self._run(query, (since,))]
+
+
+_backend = _PostgresBackend() if DATABASE_BACKEND == "postgres" else _InfluxBackend()
+
+
+# ---------------------------------------------------------------------------
+# Public interface
+# ---------------------------------------------------------------------------
+
+
+def daily_mean(measurement: str, field: str, days: int, offset_days: int, bucket_tz: str) -> list[tuple[str, float]]:
+    """Mean of `field` per calendar day in `bucket_tz`, oldest first, as
+    (YYYY-MM-DD, value). Covers the `days` days ending `offset_days` days
+    ago. Days with no data are left out."""
+    return _backend.daily_mean(measurement, field, days, offset_days, bucket_tz)
+
+
+def series(
+    measurement: str,
+    field: str,
+    since: Optional[timedelta] = None,
+    min_value: Optional[float] = None,
+    tag: Optional[tuple[str, str]] = None,
+    descending: bool = False,
+    limit: Optional[int] = None,
+) -> list[tuple[datetime, float]]:
+    """Raw (UTC datetime, value) points of one field, skipping nulls.
+    since limits it to the last span of time, min_value drops smaller
+    values, and tag=(key, value) keeps one series such as one activity."""
+    return _backend.series(measurement, field, since, min_value, tag, descending, limit)
+
+
+def tag_value_exists(measurement: str, tag: str, value: str) -> bool:
+    return _backend.tag_value_exists(measurement, tag, value)
+
+
+def latest_tag_value(measurement: str, field: str, tag: str) -> Optional[str]:
+    """The tag value (such as an ActivityID) of the most recent point that
+    has `field`."""
+    return _backend.latest_tag_value(measurement, field, tag)
+
+
+def first_tag_value_since(measurement: str, field: str, tag: str, since: timedelta) -> Optional[str]:
+    """The lowest tag value with any `field` point in the last `since`."""
+    return _backend.first_tag_value_since(measurement, field, tag, since)
+
+
+def write_annotation(ts_ns: int, text: str) -> None:
+    _backend.write_annotation(ts_ns, text)
+
+
+def list_annotations(since: timedelta) -> list[tuple[str, str]]:
+    """(RFC 3339 UTC timestamp, text) for each annotation, oldest first."""
+    return _backend.list_annotations(since)
