@@ -59,6 +59,24 @@ To show annotations in Grafana, add an annotation query to a dashboard. On Influ
 
 The API has no login of its own. The example compose file publishes it on `127.0.0.1` only. Keep it on your LAN or put it behind an authenticating reverse proxy.
 
+### Custom metrics
+
+If you write other measurements to the same database (a smart scale, a blood pressure cuff), you can make them queryable like the built-in metrics. Put a Python module on the API's path and name it in `HEALTH_API_EXTENSION`:
+
+```python
+# my_metrics.py
+EXTRA_METRICS = {
+    "weight_kg": {"measurement": "ScaleStats"},  # field name = metric name
+    "bp_systolic_sitting": {"measurement": "BloodPressure", "field": "systolic", "tags": {"posture": "sitting"}},
+    "fat_to_muscle": {"measurement": "ScaleStats", "ratio": ("fat_pct", "muscle_pct")},
+}
+EXTRA_CADENCE_DAYS = {"ScaleStats": None, "BloodPressure": None}  # None = irregular, no gap checks
+EXTRA_STALENESS_DAYS = {"ScaleStats": 14, "BloodPressure": 14}
+EXTRA_SUMMARY_METRICS = ["weight_kg"]  # also shown in /health-summary
+```
+
+A tag filter keeps only points with those tag values, and a ratio divides the two fields' daily means. For deeper changes, a wrapper module can import `api`, add its own routes to `api.app`, and set `api.READINESS_HRV_OVERRIDE` to supply HRV from a better source than the watch, such as a morning chest-strap reading.
+
 ## Using it with an AI assistant (MCP)
 
 ### Claude Code or Claude Desktop (stdio)

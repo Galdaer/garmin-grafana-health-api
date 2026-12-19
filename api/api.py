@@ -12,12 +12,13 @@ This is a general wellness tool. It is not a medical device and does not
 diagnose, treat or predict any condition. See the README's disclaimer.
 """
 
+import importlib
 import math
 import os
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import requests
@@ -81,6 +82,26 @@ STALENESS_THRESHOLD_DAYS = {
     "VO2_Max": 14,
     "FitnessAge": 2,
 }
+
+# Optional extension module, named by HEALTH_API_EXTENSION, for metrics
+# beyond garmin-grafana's own: other measurements in the same database,
+# a tag-filtered field, or a ratio of two fields (see the README's "Custom
+# metrics"). Loaded here, before MetricName fixes the list of valid names.
+# It may also define EXTRA_SUMMARY_METRICS for /health-summary.
+#   EXTRA_METRICS = {"bp_systolic_sitting": {"measurement": "BloodPressure",
+#       "field": "systolic", "tags": {"posture": "sitting"}},
+#       "fat_to_muscle": {"measurement": "Scale", "ratio": ("fat", "muscle")}}
+#   EXTRA_CADENCE_DAYS / EXTRA_STALENESS_DAYS = {"BloodPressure": 14}
+EXTENSION = (
+    importlib.import_module(os.environ["HEALTH_API_EXTENSION"]) if os.environ.get("HEALTH_API_EXTENSION") else None
+)
+METRIC_QUERIES: dict[str, dict] = {}
+if EXTENSION is not None:
+    for _name, _spec in getattr(EXTENSION, "EXTRA_METRICS", {}).items():
+        MEASUREMENT_BY_METRIC[_name] = _spec["measurement"]
+        METRIC_QUERIES[_name] = _spec
+    EXPECTED_CADENCE_DAYS.update(getattr(EXTENSION, "EXTRA_CADENCE_DAYS", {}))
+    STALENESS_THRESHOLD_DAYS.update(getattr(EXTENSION, "EXTRA_STALENESS_DAYS", {}))
 
 MetricName = Literal[tuple(MEASUREMENT_BY_METRIC.keys())]  # type: ignore[valid-type]
 # Used in the endpoint signature below so FastAPI/Pydantic validates the
@@ -171,10 +192,20 @@ def query_daily(
     (used by /health-trend to compare two equal-length consecutive
     periods)."""
     bucket_tz = "UTC" if measurement in UTC_MIDNIGHT_MEASUREMENTS else LOCAL_TZ
-    return [
-        DailyPoint(date=day, value=round(value, 2))
-        for day, value in db.daily_mean(measurement, metric, days, offset_days, bucket_tz)
-    ]
+    spec = METRIC_QUERIES.get(metric, {})
+    tags = spec.get("tags")
+    if "ratio" in spec:
+        # Ratio of the two fields' daily means, for days that have both.
+        numerator, denominator = spec["ratio"]
+        top = dict(db.daily_mean(measurement, numerator, days, offset_days, bucket_tz, tags))
+        rows = [
+            (day, top[day] / bottom)
+            for day, bottom in db.daily_mean(measurement, denominator, days, offset_days, bucket_tz, tags)
+            if day in top and bottom
+        ]
+    else:
+        rows = db.daily_mean(measurement, spec.get("field", metric), days, offset_days, bucket_tz, tags)
+    return [DailyPoint(date=day, value=round(value, 2)) for day, value in rows]
 
 
 GAP_MIN_CONSECUTIVE_DAYS = 3
@@ -547,7 +578,17 @@ class ReadinessIndexResponse(BaseModel):
     sleep_score_z_score: float
     baseline_days: int
     baseline_point_count: int
+    hrv_source: str = "wrist_overnight"
     hrv_weight: float = READINESS_WEIGHT_HRV_WRIST
+    wrist_hrv_value: Optional[float] = None
+    wrist_hrv_z_score: Optional[float] = None
+
+
+# Optional hook for a better HRV source than the watch's overnight value
+# (for example a morning chest-strap reading). Called with the latest date;
+# returns None to keep the wrist value, or a dict with value, z_score,
+# baseline_point_count, source and weight. Set by an extension module.
+READINESS_HRV_OVERRIDE: Optional[Callable[[str], Optional[dict]]] = None
 
 
 def _zscore_against_baseline(latest_value: float, baseline_values: list[float], log_transform: bool = False) -> float:
@@ -928,8 +969,17 @@ def get_health_readiness():
         if latest_date is None or latest.date > latest_date:
             latest_date = latest.date
 
-    hrv_value, hrv_z, _ = inputs["avgOvernightHrv"]
+    wrist_hrv_value, wrist_hrv_z, _ = inputs["avgOvernightHrv"]
+    hrv_value, hrv_z = wrist_hrv_value, wrist_hrv_z
+    hrv_source = "wrist_overnight"
     hrv_weight = READINESS_WEIGHT_HRV_WRIST
+    override = READINESS_HRV_OVERRIDE(latest_date) if READINESS_HRV_OVERRIDE else None
+    if override is not None:
+        hrv_z = override["z_score"]
+        hrv_value = override["value"] or hrv_value
+        hrv_source = override["source"]
+        hrv_weight = override["weight"]
+        baseline_point_counts["avgOvernightHrv"] = override["baseline_point_count"]
 
     weighted = (
         READINESS_WEIGHT_RHR * inputs["restingHeartRate"][1]
@@ -962,7 +1012,10 @@ def get_health_readiness():
         sleep_score_z_score=round(inputs["sleepScore"][1], 3),
         baseline_days=READINESS_BASELINE_DAYS,
         baseline_point_count=min(baseline_point_counts.values()),
+        hrv_source=hrv_source,
         hrv_weight=hrv_weight,
+        wrist_hrv_value=wrist_hrv_value,
+        wrist_hrv_z_score=round(wrist_hrv_z, 3),
     )
 
 
@@ -2039,6 +2092,7 @@ def get_health_metric(
 # tool calls, which also reduces the chance of a small local LLM skipping a
 # tool call it needed.
 SUMMARY_METRICS = [
+    *(getattr(EXTENSION, "EXTRA_SUMMARY_METRICS", []) if EXTENSION is not None else []),
     "restingHeartRate",
     "sleepTimeSeconds",
     "sleepScore",
@@ -2191,15 +2245,17 @@ DATA_SUMMARY_METHODOLOGY = """## Methodology & Data Quality Notes
 """
 
 
-def _daily_table_markdown(days: int) -> str:
+def _daily_table_markdown(days: int, metrics: Optional[list] = None) -> str:
     """One row per calendar day, one column per DATA_SUMMARY_METRICS entry
+    (or per entry of `metrics`)
     - the "raw daily tables" part of the export, distinct from the
     aggregated trend/outlier summary below it. Built from independent
     per-metric database queries (same as build_health_metric_response),
     then pivoted date-major so a reader can scan a single day's row
     across all metrics rather than one metric's column across all days."""
+    metrics = metrics or DATA_SUMMARY_METRICS
     by_date: dict[str, dict[str, float]] = {}
-    for metric, _, _ in DATA_SUMMARY_METRICS:
+    for metric, _, _ in metrics:
         measurement = MEASUREMENT_BY_METRIC[metric]
         for point in query_daily(metric, measurement, days):
             by_date.setdefault(point.date, {})[metric] = point.value
@@ -2207,12 +2263,12 @@ def _daily_table_markdown(days: int) -> str:
     if not by_date:
         return "*No data available in this window.*\n"
 
-    header = "| Date | " + " | ".join(label for _, label, _ in DATA_SUMMARY_METRICS) + " |\n"
-    header += "|---|" + "---|" * len(DATA_SUMMARY_METRICS) + "\n"
+    header = "| Date | " + " | ".join(label for _, label, _ in metrics) + " |\n"
+    header += "|---|" + "---|" * len(metrics) + "\n"
     rows = []
     for date in sorted(by_date.keys()):
         row_values = []
-        for metric, _, unit in DATA_SUMMARY_METRICS:
+        for metric, _, unit in metrics:
             v = by_date[date].get(metric)
             row_values.append(f"{v:g}{unit}" if v is not None else "-")
         rows.append(f"| {date} | " + " | ".join(row_values) + " |")
@@ -2220,7 +2276,7 @@ def _daily_table_markdown(days: int) -> str:
     return header + "\n".join(rows) + "\n"
 
 
-def _analytics_summary_markdown(days: int) -> str:
+def _analytics_summary_markdown(days: int, metrics: Optional[list] = None) -> str:
     """The 'analytics summary' part of the export - trend classification
     and any outliers per metric over the same window as the raw table
     above, reusing the exact same in-process function calls /health-summary
@@ -2230,7 +2286,7 @@ def _analytics_summary_markdown(days: int) -> str:
     is safe - same pattern /health-summary already established for
     build_health_metric_response)."""
     lines = []
-    for metric, label, unit in DATA_SUMMARY_METRICS:
+    for metric, label, unit in metrics or DATA_SUMMARY_METRICS:
         try:
             trend = get_health_trend(metric=metric, period_days=min(days, 90))
         except HTTPException:
@@ -2273,19 +2329,31 @@ def _resolve_data_summary_days(days: int, start: Optional[str]) -> int:
     return max((datetime.now(ZoneInfo(LOCAL_TZ)).date() - start_date).days, 1)
 
 
-def _build_data_summary_markdown(days: int) -> str:
+DATA_SUMMARY_HEADING = (
+    "# Health Data Summary\n\n"
+    "_Consumer wearable data from Garmin, summarised against the wearer's own history. Not a medical record._\n\n"
+)
+
+
+def _build_data_summary_markdown(
+    days: int,
+    metrics: Optional[list] = None,
+    methodology: Optional[str] = None,
+    heading: Optional[str] = None,
+) -> str:
     """Shared by /health-data-summary (returns this directly) and
     /health-data-summary-pdf (converts this to PDF via Gotenberg) - one
-    code path building the document, not two."""
+    code path building the document, not two. An extension can pass its
+    own metric list, methodology notes and heading."""
     end_date = datetime.now(timezone.utc).astimezone(ZoneInfo(LOCAL_TZ)).strftime("%Y-%m-%d")
     start_date_label = (datetime.now(timezone.utc) - timedelta(days=days)).astimezone(ZoneInfo(LOCAL_TZ)).strftime("%Y-%m-%d")
 
-    md = f"# Health Data Summary\n\n_Consumer wearable data from Garmin, summarised against the wearer's own history. Not a medical record._\n\n**Period:** {start_date_label} to {end_date} ({days} days)\n\n"
+    md = (heading or DATA_SUMMARY_HEADING) + f"**Period:** {start_date_label} to {end_date} ({days} days)\n\n"
     md += "## Raw Daily Values\n\n"
-    md += _daily_table_markdown(days)
+    md += _daily_table_markdown(days, metrics)
     md += "\n## Analytics Summary\n\n"
-    md += _analytics_summary_markdown(days)
-    md += "\n" + DATA_SUMMARY_METHODOLOGY
+    md += _analytics_summary_markdown(days, metrics)
+    md += "\n" + (methodology or DATA_SUMMARY_METHODOLOGY)
     return md
 
 

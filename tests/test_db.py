@@ -86,3 +86,8 @@ def test_database_error_is_a_502():
     err = db.DatabaseError("query", RuntimeError("down"))
     assert err.status_code == 502
     assert "query failed: down" in err.detail
+
+
+def test_daily_mean_tag_filter(captured):
+    db.daily_mean("BloodPressure", "systolic", 7, 0, "UTC", {"posture": "sitting"})
+    assert "time > now()-7d AND \"posture\" = 'sitting' GROUP BY" in captured["queries"][0]

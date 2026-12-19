@@ -115,11 +115,13 @@ def escape_influx_string_field(value: str) -> str:
 
 
 class _InfluxBackend:
-    def daily_mean(self, measurement, field, days, offset_days, bucket_tz):
+    def daily_mean(self, measurement, field, days, offset_days, bucket_tz, tags=None):
         if offset_days > 0:
             where = f"time > now()-{days + offset_days}d AND time < now()-{offset_days}d"
         else:
             where = f"time > now()-{days}d"
+        for key, value in (tags or {}).items():
+            where += f" AND {_influx_ident(key)} = {_influx_string(value)}"
         # GROUP BY time(1d) buckets in UTC unless tz() is given. Values
         # stored at a literal UTC midnight are bucketed in UTC on purpose.
         tz_clause = "" if bucket_tz == "UTC" else f" tz({_influx_string(bucket_tz)})"
@@ -241,13 +243,16 @@ class _PostgresBackend:
         except psycopg.Error as e:
             raise DatabaseError(action, e)
 
-    def daily_mean(self, measurement, field, days, offset_days, bucket_tz):
+    def daily_mean(self, measurement, field, days, offset_days, bucket_tz, tags=None):
         sql = self.sql
         where = [sql.SQL("{} IS NOT NULL").format(sql.Identifier(field)), sql.SQL("time > now() - %(start)s")]
         params = {"tz": bucket_tz, "start": timedelta(days=days + offset_days)}
         if offset_days > 0:
             where.append(sql.SQL("time < now() - %(end)s"))
             params["end"] = timedelta(days=offset_days)
+        for i, (key, value) in enumerate((tags or {}).items()):
+            where.append(sql.SQL("{} = %({})s").format(sql.Identifier(key), sql.SQL(f"tag{i}")))
+            params[f"tag{i}"] = value
         query = sql.SQL(
             "SELECT to_char(date_trunc('day', time AT TIME ZONE %(tz)s), 'YYYY-MM-DD') AS day, "
             "avg({field})::float8 FROM {table} WHERE {where} GROUP BY day ORDER BY day"
@@ -329,11 +334,19 @@ _backend = _PostgresBackend() if DATABASE_BACKEND == "postgres" else _InfluxBack
 # ---------------------------------------------------------------------------
 
 
-def daily_mean(measurement: str, field: str, days: int, offset_days: int, bucket_tz: str) -> list[tuple[str, float]]:
+def daily_mean(
+    measurement: str,
+    field: str,
+    days: int,
+    offset_days: int,
+    bucket_tz: str,
+    tags: Optional[dict[str, str]] = None,
+) -> list[tuple[str, float]]:
     """Mean of `field` per calendar day in `bucket_tz`, oldest first, as
     (YYYY-MM-DD, value). Covers the `days` days ending `offset_days` days
-    ago. Days with no data are left out."""
-    return _backend.daily_mean(measurement, field, days, offset_days, bucket_tz)
+    ago, keeping only points whose tags match `tags`. Days with no data are
+    left out."""
+    return _backend.daily_mean(measurement, field, days, offset_days, bucket_tz, tags)
 
 
 def series(
