@@ -10,8 +10,10 @@ Full request and response schemas are in the live OpenAPI docs at
 ## Conventions used throughout
 
 - **Local-day bucketing.** Daily values are grouped by calendar day in
-  `HEALTH_METRICS_TZ`. InfluxDB's `GROUP BY time(1d)` defaults to UTC, which
-  would assign overnight data to the wrong day.
+  `HEALTH_METRICS_TZ`. Grouping by UTC day (InfluxDB's `GROUP BY time(1d)`
+  default) would assign overnight data to the wrong day. VO2 max and fitness
+  age are the exception: garmin-grafana stores them at UTC midnight, so they
+  stay on UTC days.
 - **Smallest Worthwhile Change (SWC).** A change counts as real only when it
   exceeds 0.5 x the baseline's standard deviation (Hopkins 2000), so noisy
   metrics get a wider "stable" band than steady ones.
@@ -59,5 +61,7 @@ Full request and response schemas are in the live OpenAPI docs at
   for 60-90 seconds before stopping a recording gives a full window.
 - **Body Battery** has only moderate independent validation, so its rates are
   treated as directional.
-- **Database support.** InfluxDB 1.x only (garmin-grafana's default). InfluxDB
-  3 and the PostgreSQL backend are not supported yet.
+- **Database support.** InfluxDB 1.x (garmin-grafana's default) and
+  garmin-grafana's PostgreSQL backend, with identical results. InfluxDB 3 is
+  not supported: its open-source edition only answers queries over the last
+  72 hours, and every analysis here needs weeks of history.

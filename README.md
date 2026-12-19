@@ -2,7 +2,7 @@
 
 Personal-baseline wellness analytics for [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) users, as a typed HTTP API and an MCP server for AI assistants.
 
-garmin-grafana already stores your Garmin data in InfluxDB and charts it. This project answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
+garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and charts it. This project answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
 
 > **Not medical advice.** This is a general wellness tool for looking at your own consumer-wearable data. It is not a medical device and does not diagnose, treat, prevent or predict any disease or condition. Wrist-sensor readings are estimates. If you're worried about your health, talk to a qualified clinician.
 
@@ -10,19 +10,20 @@ garmin-grafana already stores your Garmin data in InfluxDB and charts it. This p
 
 - **18 read-only analysis endpoints**: trends, outliers, correlations (with day lags), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.
-- **Context annotations** ("travel week", "new training plan") stored in InfluxDB, so Grafana can mark them on charts.
+- **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts.
 - **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write endpoint.
 - **Typed JSON** with data-quality flags (`is_stale`, `is_sparse`, `gap_days`) so an assistant doesn't report thin data with false confidence.
 
 ## Requirements
 
-- A running garmin-grafana stack with **InfluxDB 1.x** (its default). InfluxDB 3 and the PostgreSQL backend aren't supported yet.
+- A running garmin-grafana stack using **InfluxDB 1.x** (its default) or its **PostgreSQL** backend.
+  InfluxDB 3 isn't supported: its open-source edition only answers queries over the last 72 hours, and every analysis here needs weeks of history.
 - Docker with Compose.
 
 ## Setup
 
 1. Clone this repository next to your garmin-grafana folder.
-2. Copy `.env.example` to `.env` and fill in the InfluxDB user and password from your garmin-grafana `compose.yml`, your time zone, and the name of garmin-grafana's Docker network (usually `<folder-name>_default`; check with `docker network ls`).
+2. Copy `.env.example` to `.env` and fill in the database settings from your garmin-grafana `compose.yml` (the `INFLUXDB_*` ones, or `DATABASE_BACKEND=postgres` and the `POSTGRES_*` ones), your time zone, and the name of garmin-grafana's Docker network (usually `<folder-name>_default`; check with `docker network ls`).
 3. Start the API:
 
    ```bash
@@ -41,11 +42,20 @@ garmin-grafana already stores your Garmin data in InfluxDB and charts it. This p
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `DATABASE_BACKEND` | `influxdb` | `influxdb` or `postgres`, matching garmin-grafana's setting |
 | `INFLUXDB_URL` | `http://influxdb:8086` | InfluxDB 1.x URL |
 | `INFLUXDB_DB` | `GarminStats` | Database garmin-grafana writes to |
 | `INFLUXDB_USER` / `INFLUXDB_PASSWORD` | empty | InfluxDB credentials |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `postgres` / `5432` | PostgreSQL server |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` | `garmin` / empty | PostgreSQL credentials |
+| `POSTGRES_DATABASE` | `garmin_stats` | Database garmin-grafana writes to |
+| `POSTGRES_SSLMODE` | `prefer` | libpq `sslmode` |
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
+
+The `POSTGRES_*` names and defaults are the same as garmin-grafana's, so you can copy them across. The API only reads garmin-grafana's tables; the annotation endpoint creates and writes its own `HealthAnnotations` table (or measurement, on InfluxDB).
+
+To show annotations in Grafana, add an annotation query to a dashboard. On InfluxDB: `SELECT text FROM HealthAnnotations WHERE $timeFilter`. On PostgreSQL: `SELECT time, text FROM "HealthAnnotations" WHERE $__timeFilter(time)`.
 
 The API has no login of its own. The example compose file publishes it on `127.0.0.1` only. Keep it on your LAN or put it behind an authenticating reverse proxy.
 
@@ -101,7 +111,9 @@ pip install pytest
 python -m pytest -q tests
 ```
 
-The unit tests cover the statistics with stubbed dependencies, so they need no database.
+The unit tests cover the statistics and the InfluxDB query building with stubbed dependencies, so they need no database.
+
+To check the PostgreSQL backend against your own data, copy your InfluxDB into a scratch PostgreSQL database with garmin-grafana's `influxdb_to_postgres.py --verify`, run one API container per backend with the same `HEALTH_METRICS_TZ`, and compare every endpoint's JSON. Apart from `generated_at`, the only expected difference is annotation timestamps: PostgreSQL keeps microseconds where InfluxDB keeps nanoseconds.
 
 ## Related projects
 

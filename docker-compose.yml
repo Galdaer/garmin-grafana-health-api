@@ -1,5 +1,5 @@
-# Joins garmin-grafana's existing Docker network so it can reach InfluxDB by
-# its service name. Copy .env.example to .env first.
+# Joins garmin-grafana's existing Docker network so it can reach InfluxDB or
+# PostgreSQL by its service name. Copy .env.example to .env first.
 services:
   health-api:
     build: ./api
