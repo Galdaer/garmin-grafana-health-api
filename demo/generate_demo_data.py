@@ -6,6 +6,9 @@ The data has a story the analyses can find:
   - resting heart rate improves slowly (about 55 to 51 bpm over 90 days)
   - a travel week 18-24 days ago: resting HR up, HRV down, sleep worse
   - more active days are followed by better sleep scores
+  - a Garmin Connect lifestyle journal, logged on most days: nights after
+    alcohol have lower sleep scores and HRV and a higher resting HR the next
+    morning; morning caffeine makes no difference
 
 Usage (standard library only):
   python3 demo/generate_demo_data.py --influx-url http://localhost:8086 \\
@@ -31,8 +34,20 @@ def line(measurement, fields, when):
     return f"{measurement},{TAGS} {','.join(parts)} {int(when.timestamp())}"
 
 
+def journal_line(behavior, category, status, value, day):
+    """garmin-grafana's LifestyleJournal: one point per behaviour per logged
+    day, at UTC midnight of that date, status 1 = yes."""
+    tags = f"{TAGS},behavior={behavior.replace(' ', chr(92) + ' ')},category={category}"
+    when = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    return f"LifestyleJournal,{tags} status={status}i,value={float(value)!r} {int(when.timestamp())}"
+
+
 def build(tz_name, seed=7):
     rng = random.Random(seed)
+    # The journal draws from its own random stream, so it doesn't shift the
+    # other random draws; only nights after alcohol change.
+    journal_rng = random.Random(seed + 1000)
+    prev_drank = False
     tz = ZoneInfo(tz_name)
     today = datetime.now(tz).date()
     lines = []
@@ -46,7 +61,7 @@ def build(tz_name, seed=7):
         steps = max(2500, min(17000, steps))
         if days_ago == 0:
             steps = int(steps * 0.45)  # today isn't over yet
-        rhr = round(55 - 4 * progress + rng.gauss(0, 1.1) + (5 if travel else 0))
+        rhr = round(55 - 4 * progress + rng.gauss(0, 1.1) + (5 if travel else 0) + (2 if prev_drank else 0))
         stress = rng.gauss(30, 7) + (12 if travel else 0)
         midnight = datetime.combine(day, datetime.min.time(), tz)
 
@@ -54,8 +69,8 @@ def build(tz_name, seed=7):
         # yesterday's activity, which is what the active/rest analysis finds.
         sleep_hours = rng.gauss(7.3, 0.45) - (0.9 if travel else 0)
         score = 74 + (prev_steps - 9000) / 900 + rng.gauss(0, 4) - (14 if travel else 0)
-        score = int(max(45, min(96, score)))
-        hrv = rng.gauss(52 + 4 * progress, 3.5) - (11 if travel else 0)
+        score = int(max(45, min(96, score - (7 if prev_drank else 0))))
+        hrv = rng.gauss(52 + 4 * progress, 3.5) - (11 if travel else 0) - (6 if prev_drank else 0)
         bedtime = midnight - timedelta(minutes=60 - rng.gauss(0, 25 if not travel else 55))
         wake = bedtime + timedelta(hours=sleep_hours)
         total = int(sleep_hours * 3600)
@@ -118,6 +133,15 @@ def build(tz_name, seed=7):
             utc_midnight = datetime.combine(day, datetime.min.time(), timezone.utc)
             lines.append(line("VO2_Max", {"VO2_max_value": round(45.0 + 2 * progress, 1)}, utc_midnight))
         prev_steps = steps
+
+        # Today's journal (most days logged; unlogged days have no points).
+        logged = journal_rng.random() < 0.85
+        drank = journal_rng.random() < (0.35 if travel else 0.2)
+        caffeine = journal_rng.random() < 0.5
+        if logged:
+            lines.append(journal_line("Alcohol", "Substances", int(drank), journal_rng.choice([1, 2, 2, 3]) if drank else 0, day))
+            lines.append(journal_line("Morning Caffeine", "Substances", int(caffeine), 1 if caffeine else 0, day))
+        prev_drank = logged and drank
     return lines
 
 

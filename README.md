@@ -149,14 +149,23 @@ Point an OpenAPI tool server at `http://<host>:8011/openapi.json`. No MCP server
 
 ## Trying it without a Garmin account
 
-`demo/generate_demo_data.py` writes 91 days of made-up data in garmin-grafana's InfluxDB layout. It has patterns for the analyses to find: resting heart rate slowly improves, a travel week 18 to 24 days ago raises resting HR and lowers HRV and sleep scores, and sleep is better after active days. It needs only the Python standard library.
+`demo/generate_demo_data.py` writes 91 days of made-up data in garmin-grafana's InfluxDB layout. It has patterns for the analyses to find: resting heart rate slowly improves, a travel week 18 to 24 days ago raises resting HR and lowers HRV and sleep scores, sleep is better after active days, and a lifestyle journal shows worse sleep after alcohol (morning caffeine makes no difference). It needs only the Python standard library.
 
-```bash
-docker run -d --name demo-influx -p 127.0.0.1:8086:8086 influxdb:1.8
-python3 demo/generate_demo_data.py --influx-url http://localhost:8086 --tz America/Chicago
-```
+1. Start a throwaway InfluxDB on a network named like garmin-grafana's, under the name `influxdb`, so the defaults in `.env.example` reach it:
 
-Then point the API at that InfluxDB with the same `HEALTH_METRICS_TZ`. The images in this README came from that data, with the API, the MCP server and a real Claude session:
+   ```bash
+   docker network create garmin-grafana_default
+   docker run -d --name demo-influx --network garmin-grafana_default --network-alias influxdb \
+     -p 127.0.0.1:8086:8086 -e INFLUXDB_DB=GarminStats influxdb:1.8
+   python3 demo/generate_demo_data.py --influx-url http://localhost:8086 --tz America/Chicago
+   ```
+
+2. Copy `.env.example` to `.env`, set `HEALTH_METRICS_TZ=America/Chicago`, and empty `INFLUXDB_USER` and `INFLUXDB_PASSWORD` (the demo database has no login).
+3. Start the API as in [Setup](#setup) and try `http://localhost:8011/health-lifestyle-effects`.
+
+To remove it all afterwards: `docker compose down`, `docker rm -f -v demo-influx` and `docker network rm garmin-grafana_default`.
+
+The images in this README came from this generator's data, with the API, the MCP server and a real Claude session:
 
 ![The same answer laid out as a chat](docs/images/claude-chat.png)
 
