@@ -402,6 +402,11 @@ class HealthTrendResponse(BaseModel):
     data_quality_note: Optional[str] = None
     smallest_worthwhile_change: Optional[float] = None
     coefficient_of_variation: Optional[float] = None
+    # True when the previous (comparison) window is too thin to trust - for
+    # example a 90-day request on 91 days of history, where the "previous
+    # 90 days" holds a single reading. is_sparse only describes the current
+    # window.
+    previous_is_sparse: bool = False
     # Only differs from period_days for VO2_max_value, where the requested
     # window is always overridden - see VO2_MAX_TREND_WINDOW_DAYS. None for
     # every other metric (no override happened).
@@ -559,6 +564,17 @@ def get_health_trend(
         direction = "decreasing"
 
     is_stale, is_sparse, gap_days, quality_note = assess_data_quality(measurement, current_points, period_days)
+    # The same coverage rule, applied to the comparison window: a direction
+    # computed against a baseline of one or two readings looks as confident
+    # as any other but means very little.
+    _, previous_is_sparse, _, _ = assess_data_quality(measurement, previous_points, period_days)
+    if previous_is_sparse:
+        baseline_note = (
+            f"The comparison window has only {len(previous_points)} data point(s) over {period_days} days "
+            f"({previous_points[0].date} to {previous_points[-1].date}), so this direction is unreliable - "
+            "try a shorter period_days."
+        )
+        quality_note = f"{quality_note} {baseline_note}" if quality_note else baseline_note
 
     return HealthTrendResponse(
         metric=metric,
@@ -577,6 +593,7 @@ def get_health_trend(
         data_quality_note=quality_note,
         smallest_worthwhile_change=swc,
         coefficient_of_variation=coefficient_of_variation,
+        previous_is_sparse=previous_is_sparse,
         requested_period_days=requested_period_days,
     )
 

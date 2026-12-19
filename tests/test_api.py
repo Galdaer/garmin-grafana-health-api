@@ -189,6 +189,23 @@ class TestHealthTrendSWC:
         assert t.coefficient_of_variation is None
         assert t.direction == "stable"  # 0.7% < flat 3% fallback
 
+    def test_single_reading_baseline_is_flagged(self, monkeypatch):
+        # The demo-data case: 90 days requested on 91 days of history, so
+        # the previous window holds one reading. The direction is still
+        # computed, but the response must say not to trust it.
+        self._patch(monkeypatch, [52.0] * 90, [55.0])
+        t = api.get_health_trend(metric="restingHeartRate", period_days=90)
+        assert t.previous_point_count == 1
+        assert t.previous_is_sparse is True
+        assert t.is_sparse is False
+        assert "comparison window has only 1 data point" in t.data_quality_note
+
+    def test_full_baseline_not_flagged(self, monkeypatch):
+        self._patch(monkeypatch, [52.0] * 7, [53.0, 52.0, 54.0, 53.0, 52.0, 53.0, 54.0])
+        t = api.get_health_trend(metric="restingHeartRate", period_days=7)
+        assert t.previous_is_sparse is False
+        assert t.data_quality_note is None
+
     def test_no_baseline_data_raises_404(self, monkeypatch):
         self._patch(monkeypatch, [43.0] * 3, [])
         with pytest.raises(Exception) as exc_info:

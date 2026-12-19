@@ -23,7 +23,9 @@ Full request and response schemas are in the live OpenAPI docs at
   Iglewicz & Hoaglin 1993), with |z| > 3.5 as the cut-off.
 - **Data quality flags.** Responses carry `is_stale`, `is_sparse`, `gap_days`
   and `data_quality_note` so thin or old data isn't reported with false
-  confidence.
+  confidence. `/health-trend` also sets `previous_is_sparse` when the window
+  it compares against is too thin, such as a 90-day trend on 91 days of
+  history.
 
 ## Endpoints
 
