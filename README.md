@@ -4,6 +4,10 @@ Personal-baseline wellness analytics for [garmin-grafana](https://github.com/arp
 
 garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and charts it. This project answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
 
+![Claude answering "Is my resting heart rate trending up, and do I sleep better after active days?" through the MCP server](docs/images/claude-terminal.gif)
+
+*Demo data, not a real person's: see [Trying it without a Garmin account](#trying-it-without-a-garmin-account).*
+
 > **Not medical advice.** This is a general wellness tool for looking at your own consumer-wearable data. It is not a medical device and does not diagnose, treat, prevent or predict any disease or condition. Wrist-sensor readings are estimates. If you're worried about your health, talk to a qualified clinician.
 
 ## What you get
@@ -13,6 +17,8 @@ garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and cha
 - **Chest-strap HRV**, if you record with an ECG strap such as the Garmin HRM-200: morning lnRMSSD (which then feeds readiness), Sample Entropy and DFA alpha1 from beat-to-beat R-R intervals. An optional extractor fetches those, since garmin-grafana doesn't store them.
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.
 - **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts.
+
+  ![A Grafana chart of resting heart rate, overnight HRV and sleep score with a "Travel week (conference)" annotation](docs/images/grafana-annotation.png)
 - **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write or delete endpoints.
 - **Typed JSON** with data-quality flags (`is_stale`, `is_sparse`, `gap_days`) so an assistant doesn't report thin data with false confidence.
 
@@ -139,6 +145,19 @@ This serves Streamable HTTP at `http://localhost:8012/mcp`. It has no authentica
 ### Open WebUI and other OpenAPI clients
 
 Point an OpenAPI tool server at `http://<host>:8011/openapi.json`. No MCP server is needed.
+
+## Trying it without a Garmin account
+
+`demo/generate_demo_data.py` writes 91 days of made-up data in garmin-grafana's InfluxDB layout. It has patterns for the analyses to find: resting heart rate slowly improves, a travel week 18 to 24 days ago raises resting HR and lowers HRV and sleep scores, and sleep is better after active days. It needs only the Python standard library.
+
+```bash
+docker run -d --name demo-influx -p 127.0.0.1:8086:8086 influxdb:1.8
+python3 demo/generate_demo_data.py --influx-url http://localhost:8086 --tz America/Chicago
+```
+
+Then point the API at that InfluxDB with the same `HEALTH_METRICS_TZ`. The images in this README came from that data, with the API, the MCP server and a real Claude session:
+
+![The same answer laid out as a chat](docs/images/claude-chat.png)
 
 ## Development
 
