@@ -1,0 +1,2613 @@
+"""
+garmin-grafana-health-api: typed, statistics-aware queries over the
+InfluxDB database that garmin-grafana (garmin-fetch-data) writes.
+
+Every analysis compares you with your own history (personal baselines,
+Smallest Worthwhile Change, robust z-scores), not with population norms.
+Read-only apart from the optional annotation endpoint, which writes to its
+own HealthAnnotations measurement.
+
+This is a general wellness tool. It is not a medical device and does not
+diagnose, treat or predict any condition. See the README's disclaimer.
+"""
+
+import math
+import os
+import statistics
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
+from zoneinfo import ZoneInfo
+
+import requests
+from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+
+INFLUXDB_URL = os.environ.get("INFLUXDB_URL", "http://influxdb:8086")
+INFLUXDB_DB = os.environ.get("INFLUXDB_DB", "GarminStats")
+INFLUXDB_USER = os.environ.get("INFLUXDB_USER", "")
+INFLUXDB_PASSWORD = os.environ.get("INFLUXDB_PASSWORD", "")
+LOCAL_TZ = os.environ.get("HEALTH_METRICS_TZ", "UTC")
+
+# Base query-string params for every InfluxDB v1 HTTP call (db + optional
+# basic credentials, which garmin-grafana's default InfluxDB setup uses).
+INFLUX_PARAMS = {"db": INFLUXDB_DB}
+if INFLUXDB_USER:
+    INFLUX_PARAMS.update({"u": INFLUXDB_USER, "p": INFLUXDB_PASSWORD})
+
+# Which InfluxDB measurement each metric field lives in. These are the
+# measurement and field names garmin-grafana (garmin-fetch-data) writes.
+MEASUREMENT_BY_METRIC = {
+    "restingHeartRate": "DailyStats",
+    "maxHeartRate": "DailyStats",
+    "minHeartRate": "DailyStats",
+    "restStressPercentage": "DailyStats",
+    "totalSteps": "DailyStats",
+    "totalDistanceMeters": "DailyStats",
+    "activeKilocalories": "DailyStats",
+    "bodyBatteryHighestValue": "DailyStats",
+    "bodyBatteryLowestValue": "DailyStats",
+    "bodyBatteryAtWakeTime": "DailyStats",
+    "sleepTimeSeconds": "SleepSummary",
+    "deepSleepSeconds": "SleepSummary",
+    "remSleepSeconds": "SleepSummary",
+    "lightSleepSeconds": "SleepSummary",
+    "sleepScore": "SleepSummary",
+    "avgOvernightHrv": "SleepSummary",
+    "avgSleepStress": "SleepSummary",
+    "averageSpO2Value": "SleepSummary",
+    "averageRespirationValue": "SleepSummary",
+    "VO2_max_value": "VO2_Max",
+    "fitnessAge": "FitnessAge",
+}
+
+# VO2_Max and FitnessAge are written by garmin-fetch-data with a literal
+# 00:00:00Z timestamp representing "the summary value for this UTC date" -
+# not a real event time. Applying the local-timezone clause to these would
+# shift them a full day earlier for anyone west of UTC, so they're bucketed
+# in UTC. DailyStats and SleepSummary have real timestamps and DO need
+# local-day bucketing (GROUP BY time(1d) defaults to UTC and would
+# misattribute overnight data to the wrong calendar day).
+UTC_MIDNIGHT_MEASUREMENTS = {"VO2_Max", "FitnessAge"}
+
+# Expected data cadence per measurement, used for staleness/sparsity checks.
+# Garmin measurements sync automatically and should have near-daily
+# coverage, so a gap there is a meaningful signal.
+EXPECTED_CADENCE_DAYS = {
+    "DailyStats": 1,
+    "SleepSummary": 1,
+    "VO2_Max": 7,  # Garmin computes this roughly weekly, not daily
+    "FitnessAge": 1,
+}
+
+# How many days old the latest point can be before flagging staleness.
+STALENESS_THRESHOLD_DAYS = {
+    "DailyStats": 2,
+    "SleepSummary": 2,
+    "VO2_Max": 14,
+    "FitnessAge": 2,
+}
+
+MetricName = Literal[tuple(MEASUREMENT_BY_METRIC.keys())]  # type: ignore[valid-type]
+# Used in the endpoint signature below so FastAPI/Pydantic validates the
+# metric name and documents it as an enum in the generated OpenAPI schema,
+# instead of a manual `if metric not in ...` check with a plain str type.
+
+app = FastAPI(
+    title="garmin-grafana Health API",
+    version="0.1.0",
+    description=(
+        "Personal-baseline wellness analytics over the InfluxDB database written by garmin-grafana. "
+        "Not a medical device; does not diagnose, treat or predict any condition."
+    ),
+    # operationId = the Python function name (e.g. get_health_readiness),
+    # which keeps the MCP tool names generated from this spec short.
+    generate_unique_id_function=lambda route: route.name,
+)
+
+
+class DailyPoint(BaseModel):
+    date: str
+    value: float
+
+
+class HealthMetricResponse(BaseModel):
+    metric: str
+    days: int
+    date_from: str
+    date_to: str
+    point_count: int
+    latest: DailyPoint
+    mean: float
+    min: DailyPoint
+    max: DailyPoint
+    points: list[DailyPoint]
+    is_stale: bool
+    is_sparse: bool
+    gap_days: Optional[int] = None
+    data_quality_note: Optional[str] = None
+    long_window_days: Optional[int] = None
+    long_window_mean: Optional[float] = None
+    long_window_point_count: Optional[int] = None
+    # Only populated for restingHeartRate - see classify_resting_hr_range.
+    resting_hr_range_note: Optional[str] = None
+
+
+# Context note only, not a classification: resting HR outside roughly
+# 50-100 bpm is outside the range commonly cited for adults (50-60 is common
+# in healthy and athletic adults, so a flat <60 cutoff would fire
+# constantly for a fit person). Notes <50 or >100, OR a value below the
+# wearer's own historical floor within the 50-60 band (a personal baseline that's stably 50-60 shouldn't
+# re-flag every single day - same principle as SWC elsewhere in this file,
+# applied to an absolute-range check instead of a trend).
+def classify_resting_hr_range(latest_value: float, historical_min: float) -> Optional[str]:
+    if latest_value < 50:
+        return (
+            f"{latest_value:.0f} bpm is below 50, under the range commonly cited for adults. Often normal "
+            "for athletes; worth mentioning to a clinician if it's unexpected or you feel unwell."
+        )
+    if latest_value > 100:
+        return (
+            f"{latest_value:.0f} bpm is above 100, over the range commonly cited for adults at rest. "
+            "Worth mentioning to a clinician if it persists."
+        )
+    if 50 <= latest_value < 60 and latest_value < historical_min:
+        return (
+            f"{latest_value:.0f} bpm is within the normal-for-many-adults 50-60 range, "
+            f"but below your own historical minimum ({historical_min:.0f} bpm) in this window."
+        )
+    return None
+
+
+def query_influxdb(
+    metric: str,
+    measurement: str,
+    days: int,
+    offset_days: int = 0,
+) -> list[DailyPoint]:
+    """offset_days shifts the whole window back in time - offset_days=0 is
+    "the last `days` days" (used by /health-metric, /health-summary).
+    offset_days=days is "the `days`-day period immediately before that"
+    (used by /health-trend to compare two equal-length consecutive
+    periods)."""
+    tz_clause = "" if measurement in UTC_MIDNIGHT_MEASUREMENTS else f" tz('{LOCAL_TZ}')"
+    if offset_days > 0:
+        where_clause = f"time > now()-{days + offset_days}d AND time < now()-{offset_days}d"
+    else:
+        where_clause = f"time > now()-{days}d"
+
+    select_expr = f"mean({metric})"
+
+    query = (
+        f"SELECT {select_expr} FROM {measurement} "
+        f"WHERE {where_clause} GROUP BY time(1d) fill(null){tz_clause}"
+    )
+    try:
+        resp = requests.get(
+            f"{INFLUXDB_URL}/query",
+            params={**INFLUX_PARAMS, "q": query},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    if not series:
+        return []
+
+    points = []
+    for time_str, value in series[0]["values"]:
+        if value is None:
+            continue
+        points.append(DailyPoint(date=time_str[:10], value=round(value, 2)))
+    return points
+
+
+GAP_MIN_CONSECUTIVE_DAYS = 3
+
+
+def detect_gap(measurement: str, points: list[DailyPoint], days: int) -> Optional[int]:
+    """Returns the length (in days) of the longest run of consecutive
+    missing calendar dates within the requested window, or None if no gap
+    of at least GAP_MIN_CONSECUTIVE_DAYS was found. Only meaningful for
+    measurements with a real daily expected cadence (VO2 max updates roughly
+    weekly, so it always returns None there). This is distinct from
+    is_sparse: a metric can be sparse-but-evenly-scattered (low density,
+    but no single long gap) or dense-with-one-big-gap (synced daily
+    for weeks, then nothing for 5 days, then resumed) - the same point count
+    and even the same coverage ratio can hide either pattern, and they mean
+    very different things (device/app issue vs. naturally low cadence).
+
+    Reports THAT a gap exists, not WHY - a gap can also simply mean data
+    collection hadn't started yet at the beginning of the requested window
+    (e.g. querying 90 days back when data collection has only run for ~17
+    days produces a ~73 day "gap" - not a sync failure)."""
+    if EXPECTED_CADENCE_DAYS.get(measurement) != 1:
+        return None
+
+    present_dates = {p.date for p in points}
+    today = datetime.now(ZoneInfo(LOCAL_TZ)).date()
+    longest_gap = 0
+    current_gap = 0
+    for i in range(days):
+        check_date = (today - timedelta(days=days - 1 - i)).strftime("%Y-%m-%d")
+        if check_date in present_dates:
+            current_gap = 0
+        else:
+            current_gap += 1
+            longest_gap = max(longest_gap, current_gap)
+
+    return longest_gap if longest_gap >= GAP_MIN_CONSECUTIVE_DAYS else None
+
+
+def assess_data_quality(
+    measurement: str, points: list[DailyPoint], days: int
+) -> tuple[bool, bool, Optional[int], Optional[str]]:
+    """Returns (is_stale, is_sparse, gap_days, note). Both is_stale/is_sparse
+    checks use per-measurement thresholds, not one blanket rule - daily
+    summaries sync near-daily while VO2 max updates roughly weekly, so the
+    same coverage ratio means something different for each."""
+    latest_date = datetime.strptime(points[-1].date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    age_days = (datetime.now(timezone.utc) - latest_date).days
+
+    staleness_threshold = STALENESS_THRESHOLD_DAYS.get(measurement, 3)
+    is_stale = age_days > staleness_threshold
+
+    expected_cadence = EXPECTED_CADENCE_DAYS.get(measurement)
+    is_sparse = False
+    if expected_cadence is not None:
+        expected_points = days / expected_cadence
+        coverage_ratio = len(points) / expected_points if expected_points > 0 else 1.0
+        is_sparse = coverage_ratio < 0.5
+    # Absolute floor regardless of ratio - a metric with weekly-or-sparser
+    # expected cadence over a short window can hit 100% "coverage" with just
+    # 1 point (confirmed: VO2_max_value over 7 days = 1 expected point, 1
+    # actual point, ratio 1.0, not flagged by the ratio check alone even
+    # though a single point is too thin for any min/max/trend claim to mean
+    # anything). Min/max/mean on 1-2 points are trivially identical to the
+    # single value and shouldn't be presented as if they reflect a range.
+    if len(points) < 3:
+        is_sparse = True
+
+    gap_days = detect_gap(measurement, points, days)
+
+    notes = []
+    if is_stale:
+        notes.append(f"Latest data point is {age_days} days old - may not reflect current status.")
+    if is_sparse:
+        notes.append(f"Only {len(points)} data points over {days} requested days - trend/average may be unreliable.")
+    if gap_days is not None:
+        notes.append(f"There's a {gap_days}-day gap with no data in this period - may indicate a sync issue rather than normal variation.")
+
+    return is_stale, is_sparse, gap_days, " ".join(notes) or None
+
+
+def build_health_metric_response(
+    metric: str, days: int, long_window_days: Optional[int] = None
+) -> HealthMetricResponse:
+    """Shared logic behind /health-metric and /health-summary - a plain
+    function (not the route handler itself) so /health-summary can call it
+    directly in-process for each of its key metrics, instead of making N
+    separate HTTP round-trips to itself.
+
+    long_window_days is opt-in (default None = skipped, no extra InfluxDB
+    query) - when set, also computes the mean over a longer window (e.g. 60
+    days) as a more stable "what's normal for me" baseline than the
+    requested `days` window alone can offer. A short window's own mean is
+    itself noisy (a 7-day mean can shift meaningfully week to week from
+    sampling variance, independent of any real change) - comparing against
+    a longer baseline distinguishes "this week differs from last week" from
+    "this week differs from my broader normal.\""""
+    measurement = MEASUREMENT_BY_METRIC[metric]
+    points = query_influxdb(metric, measurement, days)
+
+    if not points:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
+
+    values = [p.value for p in points]
+    mean_val = round(sum(values) / len(values), 2)
+    # points is ordered ascending by date (confirmed via InfluxDB's implicit
+    # time ordering) - Python's min/max keep the FIRST occurrence on ties,
+    # so reverse first to make the MOST RECENT date win ties instead. This
+    # matters: two days often tie on integer metrics like resting HR, and
+    # different clients would otherwise report different dates for the same
+    # tied value.
+    reversed_points = list(reversed(points))
+    min_point = min(reversed_points, key=lambda p: p.value)
+    max_point = max(reversed_points, key=lambda p: p.value)
+    latest = points[-1]
+
+    is_stale, is_sparse, gap_days, quality_note = assess_data_quality(measurement, points, days)
+
+    long_window_mean: Optional[float] = None
+    long_window_point_count: Optional[int] = None
+    if long_window_days is not None and long_window_days > days:
+        long_window_points = query_influxdb(metric, measurement, long_window_days)
+        if long_window_points:
+            long_window_mean = round(sum(p.value for p in long_window_points) / len(long_window_points), 2)
+            long_window_point_count = len(long_window_points)
+        # If the longer window genuinely has no data, leave both fields
+        # None rather than raising - the primary `days`-window result above
+        # already succeeded and is a complete, valid response on its own.
+
+    resting_hr_range_note: Optional[str] = None
+    if metric == "restingHeartRate":
+        resting_hr_range_note = classify_resting_hr_range(latest.value, min_point.value)
+
+    return HealthMetricResponse(
+        metric=metric,
+        is_stale=is_stale,
+        is_sparse=is_sparse,
+        gap_days=gap_days,
+        data_quality_note=quality_note,
+        days=days,
+        date_from=points[0].date,
+        date_to=latest.date,
+        point_count=len(points),
+        latest=latest,
+        mean=mean_val,
+        min=min_point,
+        max=max_point,
+        points=points,
+        long_window_days=long_window_days if long_window_mean is not None else None,
+        long_window_mean=long_window_mean,
+        long_window_point_count=long_window_point_count,
+        resting_hr_range_note=resting_hr_range_note,
+    )
+
+
+class HealthTrendResponse(BaseModel):
+    metric: str
+    period_days: int
+    current_period: str
+    previous_period: str
+    current_mean: float
+    previous_mean: float
+    percent_change: float
+    direction: Literal["increasing", "decreasing", "stable"]
+    current_point_count: int
+    previous_point_count: int
+    is_stale: bool
+    is_sparse: bool
+    gap_days: Optional[int] = None
+    data_quality_note: Optional[str] = None
+    smallest_worthwhile_change: Optional[float] = None
+    coefficient_of_variation: Optional[float] = None
+    # Only differs from period_days for VO2_max_value, where the requested
+    # window is always overridden - see VO2_MAX_TREND_WINDOW_DAYS. None for
+    # every other metric (no override happened).
+    requested_period_days: Optional[int] = None
+
+
+# Metrics analyzed on a log scale before computing variability - HRV
+# (rMSSD-derived metrics) is right-skewed/non-normal in raw form, and
+# nearly all sport-science HRV literature works on ln(HRV) instead
+# (Plews et al. 2013, Buchheit). Only avgOvernightHrv is log-transformed
+# here - the other metrics in this API (HR, sleep stages, etc.) don't have the same
+# established log-normal convention.
+LOG_TRANSFORM_METRICS = {"avgOvernightHrv"}
+
+# Fallback flat-percent band, used only when the baseline window has too
+# few points (<2) to compute a standard deviation for the Smallest
+# Worthwhile Change. SWC (Hopkins 2000: 0.5 * SD of the baseline window,
+# computed on log-transformed values for HRV) is the literature-backed
+# threshold used whenever there's enough data - it adapts per-metric,
+# unlike a flat percentage. On typical data, resting HR's SWC lands near 3%
+# of its mean, close to this flat fallback, while a much noisier metric like
+# restStressPercentage can have an SWC near 20% of its mean - a flat 3% band would flag
+# nearly every day's ordinary noise as a "real" trend for that metric.
+STABLE_THRESHOLD_PCT_FALLBACK = 3.0
+
+# VO2max needs different trend handling than every other metric here, per
+# sports-science research on detraining and adaptation timescales:
+#
+# 1. WINDOW: Garmin/Firstbeat updates VO2max ~weekly in small quantized
+#    steps, so a 7-day-vs-7-day comparison (this endpoint's normal default)
+#    is closer to n=1 than a real trend - meta-analyses of VO2max training
+#    studies use 6-13 week interventions, with detectable effects only at
+#    2-4+ weeks even for the fastest protocols. 28 days vs the prior 28
+#    days gives ~4 real Garmin updates per side and aligns with the
+#    fastest physiologically plausible adaptation window. This OVERRIDES
+#    whatever period_days the caller requests - a 7-day VO2max trend
+#    request would silently be near-meaningless if honored literally.
+# 2. THRESHOLD: the generic SWC formula (0.5 * SD of the baseline window)
+#    is pathologically over-sensitive for VO2max specifically - it barely
+#    varies day to day, so 0.5*SD of a handful of near-identical weekly
+#    Garmin estimates is a tiny threshold that flags the device's own
+#    quantization noise (44->45->44) as a "trend." Firstbeat's own
+#    validation reports ~5% MAPE (~3-5 mL/kg/min absolute error) against
+#    lab treadmill testing - real measurement noise on that scale, not
+#    week-to-week trend noise. A FIXED absolute threshold sized above
+#    quantization noise but below the validated error band is used
+#    instead of SWC for this one metric.
+# 3. ASYMMETRY: detraining research shows VO2max decline starts within
+#    10-15 days and continues losing ~2-3x faster than it's built back
+#    (comparable gains typically need 6-13 weeks) - decline gets a SMALLER
+#    magnitude threshold (more sensitive) than improvement.
+VO2_MAX_TREND_WINDOW_DAYS = 28
+VO2_MAX_DECLINE_THRESHOLD = 1.0  # mL/kg/min - smaller/more-sensitive, matches faster detraining timescale
+VO2_MAX_IMPROVEMENT_THRESHOLD = 1.75  # mL/kg/min - larger/less-sensitive, matches slower adaptation timescale
+
+
+@app.get("/health-trend", response_model=HealthTrendResponse)
+def get_health_trend(
+    metric: MetricName = Query(..., description="Metric field name to query"),
+    period_days: int = Query(7, gt=0, le=365, description="Length of each comparison period, in days"),
+):
+    """Window: last `period_days` (default 7) vs the equal window before it.
+    Baseline: the previous window. n: `current_point_count` /
+    `previous_point_count` (readings, which can exceed days).
+
+    Compare a metric's average over the most recent `period_days` window
+    against the equal-length window immediately before it, returning percent
+    change and a direction classification. Direction is classified using the
+    Smallest Worthwhile Change (Hopkins 2000: 0.5 * SD of the baseline/
+    previous-period window) rather than a flat percent band, wherever the
+    baseline has enough points to compute a standard deviation - this
+    adapts per-metric (a noisy metric like restStressPercentage gets a much
+    wider "stable" band than a stable one like VO2_max_value), falling back to a flat percent band only when the baseline
+    window is too thin (<2 points) to compute SD at all.
+
+    VO2_max_value is a special case (see VO2_MAX_TREND_WINDOW_DAYS above) -
+    always uses a 28-day window regardless of the requested period_days,
+    and a fixed asymmetric absolute threshold instead of SWC."""
+    measurement = MEASUREMENT_BY_METRIC[metric]
+
+    requested_period_days: Optional[int] = None
+    if metric == "VO2_max_value" and period_days != VO2_MAX_TREND_WINDOW_DAYS:
+        requested_period_days = period_days
+        period_days = VO2_MAX_TREND_WINDOW_DAYS
+
+    current_points = query_influxdb(metric, measurement, period_days, offset_days=0)
+    previous_points = query_influxdb(metric, measurement, period_days, offset_days=period_days)
+
+    if not current_points:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric} in the current {period_days}-day period.")
+    if not previous_points:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No data found for {metric} in the previous {period_days}-day period - can't compute a trend without a comparison baseline.",
+        )
+
+    current_mean = round(sum(p.value for p in current_points) / len(current_points), 2)
+    previous_mean = round(sum(p.value for p in previous_points) / len(previous_points), 2)
+
+    if previous_mean == 0:
+        percent_change = 0.0
+    else:
+        percent_change = round((current_mean - previous_mean) / abs(previous_mean) * 100, 2)
+
+    # SWC computed on the previous (baseline) period's own values - this is
+    # "how much does this metric normally vary," not the current period's
+    # variability, since we're asking "did the current period move outside
+    # the range baseline noise would normally produce."
+    previous_values = [p.value for p in previous_points]
+    swc: Optional[float] = None
+    coefficient_of_variation: Optional[float] = None
+
+    if len(previous_values) >= 2:
+        raw_sd = statistics.stdev(previous_values)
+        if metric in LOG_TRANSFORM_METRICS and all(v > 0 for v in previous_values):
+            log_values = [math.log(v) for v in previous_values]
+            log_sd = statistics.stdev(log_values)
+            # SWC in log-space translates to a percent-change threshold
+            # directly: exp(0.5*SD_log) - 1, since a change of `d` in
+            # log-space is a (exp(d)-1)*100% change in the original scale.
+            swc_log = 0.5 * log_sd
+            swc_threshold_pct = (math.exp(swc_log) - 1) * 100
+        else:
+            swc_threshold_pct = (0.5 * raw_sd / abs(previous_mean) * 100) if previous_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
+        # Reported in the metric's own units regardless of which space
+        # (log or raw) the threshold was derived in - a caller expects
+        # "how many raw units is a real change," not a log-space number.
+        swc = round(0.5 * raw_sd, 4)
+        coefficient_of_variation = round(raw_sd / abs(previous_mean) * 100, 2) if previous_mean != 0 else None
+        stable_band_pct = swc_threshold_pct
+    else:
+        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
+
+    absolute_change = current_mean - previous_mean
+
+    if metric == "VO2_max_value":
+        # Fixed absolute mL/kg/min threshold instead of SWC (see
+        # VO2_MAX_TREND_WINDOW_DAYS comment above) - VO2max's day-to-day
+        # variance is too small for 0.5*SD to be a meaningful "real change"
+        # bar, it just flags Garmin's own quantization noise. Asymmetric:
+        # decline is flagged at a smaller magnitude than improvement, since
+        # detraining research shows decline happens faster than comparable
+        # gains are built.
+        if absolute_change <= -VO2_MAX_DECLINE_THRESHOLD:
+            direction: Literal["increasing", "decreasing", "stable"] = "decreasing"
+        elif absolute_change >= VO2_MAX_IMPROVEMENT_THRESHOLD:
+            direction = "increasing"
+        else:
+            direction = "stable"
+    elif abs(percent_change) < stable_band_pct:
+        direction = "stable"
+    elif percent_change > 0:
+        direction = "increasing"
+    else:
+        direction = "decreasing"
+
+    is_stale, is_sparse, gap_days, quality_note = assess_data_quality(measurement, current_points, period_days)
+
+    return HealthTrendResponse(
+        metric=metric,
+        period_days=period_days,
+        current_period=f"{current_points[0].date} to {current_points[-1].date}",
+        previous_period=f"{previous_points[0].date} to {previous_points[-1].date}",
+        current_mean=current_mean,
+        previous_mean=previous_mean,
+        percent_change=percent_change,
+        direction=direction,
+        current_point_count=len(current_points),
+        previous_point_count=len(previous_points),
+        is_stale=is_stale,
+        is_sparse=is_sparse,
+        gap_days=gap_days,
+        data_quality_note=quality_note,
+        smallest_worthwhile_change=swc,
+        coefficient_of_variation=coefficient_of_variation,
+        requested_period_days=requested_period_days,
+    )
+
+
+READINESS_BASELINE_DAYS = 30
+# Input weights. Watch resting HR tracks ECG closely, but single-night
+# wrist HRV is much less accurate as an absolute number (Sensors, 2026), so
+# wrist HRV counts half.
+READINESS_WEIGHT_RHR = 1.0
+READINESS_WEIGHT_SLEEP = 1.0
+READINESS_WEIGHT_HRV_WRIST = 0.5
+
+
+class ReadinessIndexResponse(BaseModel):
+    date: str
+    readiness_z_score: float
+    interpretation: Literal["well_recovered", "typical", "possible_incomplete_recovery"]
+    resting_hr_value: float
+    resting_hr_z_score: float
+    hrv_value: float
+    hrv_z_score: float
+    sleep_score_value: float
+    sleep_score_z_score: float
+    baseline_days: int
+    baseline_point_count: int
+    hrv_weight: float = READINESS_WEIGHT_HRV_WRIST
+
+
+def _zscore_against_baseline(latest_value: float, baseline_values: list[float], log_transform: bool = False) -> float:
+    """baseline_values should NOT include latest_value itself - comparing
+    today against a baseline that already includes today would understate
+    how unusual today actually is, especially with few baseline points."""
+    if log_transform and all(v > 0 for v in baseline_values) and latest_value > 0:
+        baseline_values = [math.log(v) for v in baseline_values]
+        latest_value = math.log(latest_value)
+    mean_val = sum(baseline_values) / len(baseline_values)
+    if len(baseline_values) < 2:
+        return 0.0
+    sd = statistics.stdev(baseline_values)
+    if sd == 0:
+        return 0.0
+    return (latest_value - mean_val) / sd
+
+
+# Sustained resting-HR deviation from a personal baseline. A single
+# elevated day is common noise (a bad night, stress, alcohol); the
+# persistence gate (2+ consecutive days at >= 1.5 SD above your own
+# baseline) is what separates a sustained shift from one-day noise. The
+# approach follows published wearable research on personal resting-HR
+# baselines (e.g. Mishra et al. 2020, Nature Biomedical Engineering,
+# PMC9020268), but this endpoint only reports a deviation from YOUR OWN
+# history - it does not detect, diagnose or predict any condition.
+# Respiration (up), steps (down) and sleep score (down) are reported as
+# context only; they don't change `flagged`.
+# Baseline gap: the baseline ends RHR_DEVIATION_BASELINE_GAP_DAYS before the
+# tested days instead of right next to them, so a shift that builds slowly
+# over 1-2 weeks can't raise its own baseline and hide itself (Cacheda et
+# al., Digital Health, 2026, found a gapped baseline worked better).
+RHR_DEVIATION_BASELINE_DAYS = 28
+RHR_DEVIATION_BASELINE_GAP_DAYS = 14
+RHR_DEVIATION_PERSISTENCE_DAYS = 2
+RHR_DEVIATION_RHR_Z_THRESHOLD = 1.5
+RHR_DEVIATION_CORROBORATING_Z = 1.0
+
+
+def _gapped_baseline(points: list[DailyPoint], first_recent_date: str) -> list[float]:
+    """Values from the RHR_DEVIATION_BASELINE_DAYS-day window that ends
+    RHR_DEVIATION_BASELINE_GAP_DAYS before first_recent_date."""
+    first = datetime.strptime(first_recent_date, "%Y-%m-%d").date()
+    end = first - timedelta(days=RHR_DEVIATION_BASELINE_GAP_DAYS)  # exclusive
+    start = end - timedelta(days=RHR_DEVIATION_BASELINE_DAYS)
+    return [p.value for p in points if start <= datetime.strptime(p.date, "%Y-%m-%d").date() < end]
+
+
+def _corroborating(metric: str, recent_dates: list[str], days: int, direction: int) -> Optional[bool]:
+    """True if `metric` deviates from its own gapped baseline by at least
+    RHR_DEVIATION_CORROBORATING_Z SD in the "worse" direction (+1 =
+    higher is worse, -1 = lower is worse) on any of the recent dates. None
+    when there isn't enough data to check (distinct from "checked, normal")."""
+    points = query_influxdb(metric, MEASUREMENT_BY_METRIC[metric], days)
+    baseline = _gapped_baseline(points, recent_dates[0])
+    check_dates = set(recent_dates)
+    if metric in PARTIAL_TODAY_METRICS:
+        # today's running total is partial - see PARTIAL_TODAY_METRICS
+        check_dates.discard(str(datetime.now(ZoneInfo(LOCAL_TZ)).date()))
+    recent = [p for p in points if p.date in check_dates]
+    if len(baseline) < 2 or not recent:
+        return None
+    return any(direction * _zscore_against_baseline(p.value, baseline) >= RHR_DEVIATION_CORROBORATING_Z
+               for p in recent)
+
+
+class BaselineDeviationResponse(BaseModel):
+    flagged: bool
+    persistence_days_required: int
+    consecutive_elevated_days: int
+    baseline_days: int
+    resting_hr_baseline_mean: Optional[float] = None
+    recent_resting_hr_z_scores: list[float]
+    recent_resting_hr_values: list[float]
+    recent_dates: list[str]
+    respiration_corroborating: Optional[bool] = None
+    steps_drop_corroborating: Optional[bool] = None
+    sleep_score_drop_corroborating: Optional[bool] = None
+    baseline_start: Optional[str] = None
+    baseline_end: Optional[str] = None
+    note: str
+
+
+@app.get("/health-baseline-deviation", response_model=BaselineDeviationResponse)
+def get_health_baseline_deviation():
+    """Checks whether restingHeartRate has been elevated (z >= 1.5) above
+    this person's own 28-day baseline on each of the last 2 days. The
+    baseline window is the 28 days that end 14 full days before the first
+    tested day (with today as day 0: days -43 to -16), so a slowly
+    building shift can't hide inside it; baseline_start /
+    baseline_end report the exact dates and baseline_days the point count.
+    When flagged, respiration (up), steps (down) and sleep score (down) are
+    each reported as corroborating if any recent day is >= 1 SD from its own
+    gapped baseline in that direction - context only, they don't change
+    `flagged`. Detailed rationale: consecutive days - see the module comment above for why persistence
+    (not a single elevated day) is the key signal, per the cited DETECT
+    study methodology. Only the ELEVATED direction is checked. Descriptive
+    only: a deviation from your own baseline, not a diagnosis. 404s if there isn't enough data to
+    evaluate both the recent window and a real baseline."""
+    measurement = MEASUREMENT_BY_METRIC["restingHeartRate"]
+    total_days_needed = (
+        RHR_DEVIATION_BASELINE_DAYS + RHR_DEVIATION_BASELINE_GAP_DAYS + RHR_DEVIATION_PERSISTENCE_DAYS
+    )
+    points = query_influxdb("restingHeartRate", measurement, total_days_needed)
+
+    if len(points) < RHR_DEVIATION_PERSISTENCE_DAYS + 2:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Only {len(points)} restingHeartRate point(s) available - need at least "
+                f"{RHR_DEVIATION_PERSISTENCE_DAYS + 2} to evaluate a baseline deviation."
+            ),
+        )
+
+    # The most recent RHR_DEVIATION_PERSISTENCE_DAYS points are evaluated
+    # against a fixed, gapped baseline - NOT one that slides day-by-day
+    # (which would let "yesterday's elevated reading" contaminate today's
+    # baseline and understate persistence).
+    recent_points = points[-RHR_DEVIATION_PERSISTENCE_DAYS:]
+    recent_dates = [p.date for p in recent_points]
+    baseline_values = _gapped_baseline(points, recent_dates[0])
+    first_recent = datetime.strptime(recent_dates[0], "%Y-%m-%d").date()
+    baseline_end_date = first_recent - timedelta(days=RHR_DEVIATION_BASELINE_GAP_DAYS + 1)
+    baseline_start_date = baseline_end_date - timedelta(days=RHR_DEVIATION_BASELINE_DAYS - 1)
+
+    if len(baseline_values) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Only {len(baseline_values)} baseline point(s) between {baseline_start_date} and "
+            f"{baseline_end_date} - need at least 2 to compute a baseline.",
+        )
+
+    baseline_mean = round(sum(baseline_values) / len(baseline_values), 2)
+
+    recent_z_scores = [_zscore_against_baseline(p.value, baseline_values) for p in recent_points]
+    consecutive_elevated_days = 0
+    for z in reversed(recent_z_scores):
+        if z >= RHR_DEVIATION_RHR_Z_THRESHOLD:
+            consecutive_elevated_days += 1
+        else:
+            break
+
+    flagged = consecutive_elevated_days >= RHR_DEVIATION_PERSISTENCE_DAYS
+
+    # Respiration is corroborating context only, per the module comment -
+    # None (not False) if there's no respiration data to check at all,
+    # distinct from "checked and it wasn't elevated."
+    respiration_corroborating: Optional[bool] = None
+    steps_drop_corroborating: Optional[bool] = None
+    sleep_score_drop_corroborating: Optional[bool] = None
+    if flagged:
+        respiration_corroborating = _corroborating("averageRespirationValue", recent_dates, total_days_needed, +1)
+        steps_drop_corroborating = _corroborating("totalSteps", recent_dates, total_days_needed, -1)
+        sleep_score_drop_corroborating = _corroborating("sleepScore", recent_dates, total_days_needed, -1)
+
+    if flagged:
+        note = (
+            f"Resting heart rate has been elevated ({RHR_DEVIATION_RHR_Z_THRESHOLD}+ SD above "
+            f"personal baseline) for {consecutive_elevated_days} consecutive day(s) - a pattern "
+            "worth noting alongside how you feel. This is a deviation from your own history, not a "
+            "diagnosis or medical advice - if you're concerned about your health, talk to a clinician."
+        )
+        also = [
+            label for label, hit in (
+                ("respiration rate is elevated", respiration_corroborating),
+                ("steps are down", steps_drop_corroborating),
+                ("sleep score is down", sleep_score_drop_corroborating),
+            ) if hit
+        ]
+        if also:
+            note += " Over the same days " + ", ".join(also) + ", which corroborates the signal."
+    else:
+        note = "No sustained resting heart rate elevation detected."
+
+    return BaselineDeviationResponse(
+        flagged=flagged,
+        persistence_days_required=RHR_DEVIATION_PERSISTENCE_DAYS,
+        consecutive_elevated_days=consecutive_elevated_days,
+        baseline_days=len(baseline_values),
+        resting_hr_baseline_mean=baseline_mean,
+        recent_resting_hr_z_scores=[round(z, 3) for z in recent_z_scores],
+        recent_resting_hr_values=[p.value for p in recent_points],
+        recent_dates=recent_dates,
+        respiration_corroborating=respiration_corroborating,
+        steps_drop_corroborating=steps_drop_corroborating,
+        sleep_score_drop_corroborating=sleep_score_drop_corroborating,
+        baseline_start=str(baseline_start_date),
+        baseline_end=str(baseline_end_date),
+        note=note,
+    )
+
+
+# Long-window, multi-signal drift. Outliers and
+# the resting-HR baseline deviation look at single days or 2-day runs; a change that builds
+# over weeks slips under both. This compares the last DRIFT_RECENT_DAYS
+# mean with a DRIFT_BASELINE_DAYS baseline that ends right before it, for
+# several signals at once, and counts how many have moved the "worse" way.
+# Size of a shift = (recent mean - baseline mean) / baseline daily SD - the
+# same 0.5 x SD Smallest Worthwhile Change convention used by /health-trend
+# (Hopkins 2000), not a standard-error z, which would call tiny shifts
+# "significant" just because 7 days were averaged. HRV is compared in log
+# space (its spread scales with its level), as in the readiness index.
+# Requiring 2+ signals to agree follows Cacheda et al. (Digital Health,
+# Aug 2026), where adding steps and sleep deviation to RHR raised F1.
+DRIFT_RECENT_DAYS = 7
+DRIFT_BASELINE_DAYS = 60
+DRIFT_THRESHOLD_SD = 0.5
+DRIFT_MIN_RECENT_POINTS = 4
+DRIFT_MIN_BASELINE_POINTS = 20
+DRIFT_MIN_AGREEING_SIGNALS = 2
+# Running daily totals: today's value is partial until midnight (e.g. 631
+# steps at 8:45 a.m. vs ~5-9k for full days), which would read as a steep
+# drop every morning. For these the windows end YESTERDAY. Overnight
+# metrics (sleep score, HRV, respiration, RHR) dated today are already
+# complete, so they keep today.
+PARTIAL_TODAY_METRICS = {"totalSteps"}
+# metric -> (direction that is "worse": +1 higher / -1 lower, log-transform)
+DRIFT_SIGNALS: dict[str, tuple[int, bool]] = {
+    "restingHeartRate": (+1, False),
+    "avgOvernightHrv": (-1, True),
+    "sleepScore": (-1, False),
+    "totalSteps": (-1, False),
+    "averageRespirationValue": (+1, False),
+}
+
+
+class DriftSignal(BaseModel):
+    metric: str
+    recent_mean: Optional[float] = None
+    baseline_mean: Optional[float] = None
+    recent_points: int
+    baseline_points: int
+    shift_sd: Optional[float] = None  # signed, in baseline SDs (log space for HRV)
+    direction: str  # "worse" | "better" | "stable" | "insufficient_data"
+
+
+class DriftResponse(BaseModel):
+    recent_days: int
+    baseline_days: int
+    recent_start: str
+    baseline_start: str
+    baseline_end: str
+    threshold_sd: float
+    signals: list[DriftSignal]
+    worsening_count: int
+    improving_count: int
+    multi_signal_worsening: bool
+    note: str
+
+
+@app.get("/health-drift", response_model=DriftResponse)
+def get_health_drift():
+    """Slow, multi-signal drift: compares each of resting HR, overnight HRV
+    (log), sleep score, steps and respiration over the LAST 7 DAYS against
+    the 60 DAYS BEFORE THAT (baseline_start..baseline_end, non-overlapping).
+    shift_sd = (7-day mean - baseline mean) / baseline daily SD; |shift_sd|
+    >= 0.5 counts as drift, labelled worse/better by each signal's own
+    direction (RHR and respiration up = worse; HRV, sleep and steps down =
+    worse). Steps (a running daily total) use the 7 complete days ending
+    yesterday, since today's count is partial. multi_signal_worsening is true when 2+ signals drift worse at
+    the same time - a single drifting signal is common and usually benign.
+    Signals with < 4 recent or < 20 baseline days report insufficient_data.
+    Descriptive only: not a diagnosis, and no notification is sent from it."""
+    today = datetime.now(ZoneInfo(LOCAL_TZ)).date()
+    recent_start = today - timedelta(days=DRIFT_RECENT_DAYS - 1)
+    baseline_end = recent_start - timedelta(days=1)
+    baseline_start = recent_start - timedelta(days=DRIFT_BASELINE_DAYS)
+    total_days = DRIFT_RECENT_DAYS + DRIFT_BASELINE_DAYS
+
+    signals: list[DriftSignal] = []
+    for metric, (worse_dir, log_transform) in DRIFT_SIGNALS.items():
+        shift_days = 1 if metric in PARTIAL_TODAY_METRICS else 0
+        r_start = recent_start - timedelta(days=shift_days)
+        r_end = today - timedelta(days=shift_days)
+        b_start = baseline_start - timedelta(days=shift_days)
+        b_end = baseline_end - timedelta(days=shift_days)
+        points = query_influxdb(metric, MEASUREMENT_BY_METRIC[metric], total_days + shift_days)
+        recent = [p.value for p in points if str(r_start) <= p.date <= str(r_end)]
+        baseline = [p.value for p in points if str(b_start) <= p.date <= str(b_end)]
+        if len(recent) < DRIFT_MIN_RECENT_POINTS or len(baseline) < DRIFT_MIN_BASELINE_POINTS:
+            signals.append(DriftSignal(
+                metric=metric, recent_points=len(recent), baseline_points=len(baseline),
+                direction="insufficient_data",
+            ))
+            continue
+        if log_transform and all(v > 0 for v in recent):
+            # geometric mean, so _zscore_against_baseline's log of it equals the mean of logs
+            recent_summary = math.exp(statistics.mean(math.log(v) for v in recent))
+        else:
+            recent_summary = statistics.mean(recent)
+        shift = _zscore_against_baseline(recent_summary, baseline, log_transform=log_transform)
+        if abs(shift) < DRIFT_THRESHOLD_SD:
+            direction = "stable"
+        else:
+            direction = "worse" if shift * worse_dir > 0 else "better"
+        signals.append(DriftSignal(
+            metric=metric,
+            recent_mean=round(statistics.mean(recent), 2),
+            baseline_mean=round(statistics.mean(baseline), 2),
+            recent_points=len(recent),
+            baseline_points=len(baseline),
+            shift_sd=round(shift, 3),
+            direction=direction,
+        ))
+
+    worse = [sig for sig in signals if sig.direction == "worse"]
+    better = [sig for sig in signals if sig.direction == "better"]
+    multi = len(worse) >= DRIFT_MIN_AGREEING_SIGNALS
+    if multi:
+        note = (
+            f"{len(worse)} signals have drifted the unfavourable way over the last {DRIFT_RECENT_DAYS} days "
+            f"versus the {DRIFT_BASELINE_DAYS} days before: " + ", ".join(sig.metric for sig in worse)
+            + ". Several signals shifting together is more meaningful than one; worth watching, not a diagnosis."
+        )
+    elif worse:
+        note = f"Only {worse[0].metric} has drifted unfavourably; a single drifting signal is common."
+    else:
+        note = "No unfavourable drift in any signal."
+
+    return DriftResponse(
+        recent_days=DRIFT_RECENT_DAYS,
+        baseline_days=DRIFT_BASELINE_DAYS,
+        recent_start=str(recent_start),
+        baseline_start=str(baseline_start),
+        baseline_end=str(baseline_end),
+        threshold_sd=DRIFT_THRESHOLD_SD,
+        signals=signals,
+        worsening_count=len(worse),
+        improving_count=len(better),
+        multi_signal_worsening=multi,
+        note=note,
+    )
+
+
+@app.get("/health-readiness", response_model=ReadinessIndexResponse)
+def get_health_readiness():
+    """Composite recovery-readiness score for the latest day: a WEIGHTED mean
+    of z-scores for resting HR (weight 1, sign flipped so lower = better),
+    sleep score (weight 1) and HRV, each against that metric's own previous
+    30 days (today excluded; baseline_point_count = smallest n). HRV is the
+    watch's overnight value at weight 0.5 (wrist HRV is unreliable as an
+    absolute number). readiness_z_score <= -0.5 =
+    possible_incomplete_recovery, >= +0.5 = well_recovered, else typical.
+    404s if any metric has no data; 422s if fewer than 2 baseline points."""
+    inputs: dict[str, tuple[float, float, bool]] = {}  # metric -> (latest, z, flip_sign)
+    baseline_point_counts: dict[str, int] = {}
+    latest_date: Optional[str] = None
+
+    for metric, flip_sign, log_transform in (
+        ("restingHeartRate", True, False),
+        ("avgOvernightHrv", False, True),
+        ("sleepScore", False, False),
+    ):
+        measurement = MEASUREMENT_BY_METRIC[metric]
+        points = query_influxdb(metric, measurement, READINESS_BASELINE_DAYS + 1)
+        if not points:
+            raise HTTPException(status_code=404, detail=f"No data found for {metric} - can't compute readiness without it.")
+
+        latest = points[-1]
+        baseline_points = points[:-1]
+        if len(baseline_points) < 2:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Only {len(baseline_points)} baseline point(s) for {metric} (excluding today) - "
+                    "need at least 2 to compute a meaningful baseline."
+                ),
+            )
+
+        z = _zscore_against_baseline(latest.value, [p.value for p in baseline_points], log_transform=log_transform)
+        if flip_sign:
+            z = -z
+        inputs[metric] = (latest.value, z, flip_sign)
+        baseline_point_counts[metric] = len(baseline_points)
+        # All three should share the same latest date in the normal case
+        # (same-night Garmin sync) - if they don't, report whichever is
+        # latest rather than picking one arbitrarily.
+        if latest_date is None or latest.date > latest_date:
+            latest_date = latest.date
+
+    hrv_value, hrv_z, _ = inputs["avgOvernightHrv"]
+    hrv_weight = READINESS_WEIGHT_HRV_WRIST
+
+    weighted = (
+        READINESS_WEIGHT_RHR * inputs["restingHeartRate"][1]
+        + READINESS_WEIGHT_SLEEP * inputs["sleepScore"][1]
+        + hrv_weight * hrv_z
+    )
+    readiness_z = weighted / (READINESS_WEIGHT_RHR + READINESS_WEIGHT_SLEEP + hrv_weight)
+
+    # Thresholds are the SAME +-0.5 SD Smallest Worthwhile Change convention
+    # used elsewhere in this file (Hopkins 2000), applied to a composite
+    # z-score instead of a percent-change - a z-score IS already in SD
+    # units, so +-0.5 reads directly as "half a personal standard deviation
+    # better/worse than typical."
+    if readiness_z <= -0.5:
+        interpretation: Literal["well_recovered", "typical", "possible_incomplete_recovery"] = "possible_incomplete_recovery"
+    elif readiness_z >= 0.5:
+        interpretation = "well_recovered"
+    else:
+        interpretation = "typical"
+
+    return ReadinessIndexResponse(
+        date=latest_date,
+        readiness_z_score=round(readiness_z, 3),
+        interpretation=interpretation,
+        resting_hr_value=inputs["restingHeartRate"][0],
+        resting_hr_z_score=round(inputs["restingHeartRate"][1], 3),
+        hrv_value=hrv_value,
+        hrv_z_score=round(hrv_z, 3),
+        sleep_score_value=inputs["sleepScore"][0],
+        sleep_score_z_score=round(inputs["sleepScore"][1], 3),
+        baseline_days=READINESS_BASELINE_DAYS,
+        baseline_point_count=min(baseline_point_counts.values()),
+        hrv_weight=hrv_weight,
+    )
+
+
+class HealthCorrelationResponse(BaseModel):
+    metric_a: str
+    metric_b: str
+    days: int
+    matched_point_count: int
+    correlation_coefficient: float
+    strength: Literal["none", "weak", "moderate", "strong", "very strong"]
+    direction: Literal["positive", "negative", "none"]
+    is_sparse: bool
+    data_quality_note: Optional[str] = None
+    best_lag_days: Optional[int] = None
+    best_lag_correlation_coefficient: Optional[float] = None
+    best_lag_matched_point_count: Optional[int] = None
+
+
+# Absolute-value bands for describing a Pearson correlation coefficient in
+# plain terms - standard rough convention (not a rigid statistical
+# standard, but a widely-used rule of thumb), so the LLM doesn't have to
+# interpret a raw -0.42 itself.
+def classify_correlation_strength(r: float) -> Literal["none", "weak", "moderate", "strong", "very strong"]:
+    abs_r = abs(r)
+    if abs_r < 0.1:
+        return "none"
+    if abs_r < 0.3:
+        return "weak"
+    if abs_r < 0.5:
+        return "moderate"
+    if abs_r < 0.7:
+        return "strong"
+    return "very strong"
+
+
+def correlation_at_lag(
+    values_by_date_a: dict, values_by_date_b: dict, lag_days: int
+) -> tuple[Optional[float], int]:
+    """Correlate metric_a on date D against metric_b on date D+lag_days -
+    positive lag_days means metric_a LEADS metric_b (e.g. lag_days=1 tests
+    "does today's metric_a predict tomorrow's metric_b"). Returns (r, n) -
+    r is None if fewer than 3 shared pairs or either side has zero variance
+    at this lag, matching the same-day endpoint's guardrails."""
+    pairs = []
+    for date_a, value_a in values_by_date_a.items():
+        shifted_date = (datetime.strptime(date_a, "%Y-%m-%d") + timedelta(days=lag_days)).strftime("%Y-%m-%d")
+        if shifted_date in values_by_date_b:
+            pairs.append((value_a, values_by_date_b[shifted_date]))
+
+    if len(pairs) < 3:
+        return None, len(pairs)
+
+    series_a = [p[0] for p in pairs]
+    series_b = [p[1] for p in pairs]
+    try:
+        r = statistics.correlation(series_a, series_b)
+    except statistics.StatisticsError:
+        return None, len(pairs)
+    return r, len(pairs)
+
+
+@app.get("/health-correlation", response_model=HealthCorrelationResponse)
+def get_health_correlation(
+    metric_a: MetricName = Query(..., description="First metric field name"),
+    metric_b: MetricName = Query(..., description="Second metric field name"),
+    days: int = Query(30, gt=0, le=730, description="How many days back to query"),
+    max_lag_days: int = Query(
+        0,
+        ge=0,
+        le=14,
+        description=(
+            "If > 0, also test lagged correlations from -max_lag_days to +max_lag_days "
+            "(metric_a's value on day D vs metric_b's value on day D+lag) and report "
+            "whichever lag maximizes |r|, alongside the same-day (lag=0) result. "
+            "Positive best_lag_days means metric_a leads metric_b by that many days."
+        ),
+    ),
+):
+    """Window: last `days` (default 30). Baseline: none (pairs dates). n:
+    `matched_point_count` (and `best_lag_matched_point_count` for the lag).
+
+    Compute the Pearson correlation between two metrics over the same
+    date range, aligned by matching dates (a metric with no reading on a
+    given day is simply excluded from that day's pair, not filled with a
+    guess). Offloads correlation math onto deterministic code instead of
+    asking an LLM to eyeball two lists of numbers and guess whether they
+    move together.
+
+    Same-day correlation (lag=0) can understate a real relationship where
+    one metric predicts the OTHER on a later day rather than moving with it
+    same-day (e.g. poor sleep/low HRV predicting elevated stress the next
+    day, not the same day) - max_lag_days optionally searches for this."""
+    if metric_a == metric_b:
+        raise HTTPException(status_code=422, detail="metric_a and metric_b must be different metrics.")
+
+    measurement_a = MEASUREMENT_BY_METRIC[metric_a]
+    measurement_b = MEASUREMENT_BY_METRIC[metric_b]
+    points_a = query_influxdb(metric_a, measurement_a, days)
+    points_b = query_influxdb(metric_b, measurement_b, days)
+
+    if not points_a:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric_a} in the last {days} days.")
+    if not points_b:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric_b} in the last {days} days.")
+
+    values_by_date_a = {p.date: p.value for p in points_a}
+    values_by_date_b = {p.date: p.value for p in points_b}
+    shared_dates = sorted(set(values_by_date_a) & set(values_by_date_b))
+
+    if len(shared_dates) < 3:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {len(shared_dates)} overlapping date(s) between {metric_a} and {metric_b} "
+                f"in the last {days} days - not enough shared data to compute a meaningful correlation."
+            ),
+        )
+
+    series_a = [values_by_date_a[d] for d in shared_dates]
+    series_b = [values_by_date_b[d] for d in shared_dates]
+
+    # statistics.correlation raises StatisticsError if either series has
+    # zero variance (every value identical). No correlation
+    # is computable against a constant, which is a real, reportable answer,
+    # not an error to surface as a 500.
+    try:
+        r = round(statistics.correlation(series_a, series_b), 3)
+    except statistics.StatisticsError:
+        return HealthCorrelationResponse(
+            metric_a=metric_a,
+            metric_b=metric_b,
+            days=days,
+            matched_point_count=len(shared_dates),
+            correlation_coefficient=0.0,
+            strength="none",
+            direction="none",
+            is_sparse=len(shared_dates) < 5,
+            data_quality_note=f"{metric_a} or {metric_b} had no variance (a constant value) in this period - correlation is undefined.",
+        )
+
+    strength = classify_correlation_strength(r)
+    direction: Literal["positive", "negative", "none"] = "none" if strength == "none" else ("positive" if r > 0 else "negative")
+    is_sparse = len(shared_dates) < 5
+    quality_note = (
+        f"Only {len(shared_dates)} overlapping data points - correlation may not be reliable." if is_sparse else None
+    )
+
+    best_lag_days: Optional[int] = None
+    best_lag_r: Optional[float] = None
+    best_lag_n: Optional[int] = None
+
+    if max_lag_days > 0:
+        # lag=0 is already computed above (same shared_dates/r) - only test
+        # the nonzero lags here, then compare against the lag=0 result too.
+        best_lag_days, best_lag_r, best_lag_n = 0, r, len(shared_dates)
+        for lag in list(range(1, max_lag_days + 1)) + list(range(-1, -max_lag_days - 1, -1)):
+            lag_r, lag_n = correlation_at_lag(values_by_date_a, values_by_date_b, lag)
+            if lag_r is not None and abs(lag_r) > abs(best_lag_r):
+                best_lag_days, best_lag_r, best_lag_n = lag, round(lag_r, 3), lag_n
+
+    return HealthCorrelationResponse(
+        metric_a=metric_a,
+        metric_b=metric_b,
+        days=days,
+        matched_point_count=len(shared_dates),
+        correlation_coefficient=r,
+        strength=strength,
+        direction=direction,
+        is_sparse=is_sparse,
+        data_quality_note=quality_note,
+        best_lag_days=best_lag_days,
+        best_lag_correlation_coefficient=best_lag_r,
+        best_lag_matched_point_count=best_lag_n,
+    )
+
+
+class OutlierPoint(BaseModel):
+    date: str
+    value: float
+    modified_z_score: float
+
+
+class HealthOutliersResponse(BaseModel):
+    metric: str
+    days: int
+    point_count: int
+    median: float
+    mad: float
+    outliers: list[OutlierPoint]
+    is_sparse: bool
+    data_quality_note: Optional[str] = None
+
+
+MODIFIED_Z_SCORE_THRESHOLD = 3.5  # Iglewicz & Hoaglin's recommended cutoff
+
+
+def compute_modified_z_scores(values: list[float]) -> tuple[float, float, list[float]]:
+    """Modified z-score (Iglewicz & Hoaglin): 0.6745 * (x - median) / MAD,
+    where MAD is the median absolute deviation from the median. Robust to
+    the same outliers it's trying to detect, unlike a mean/SD-based z-score
+    where a single wild point inflates the SD used to judge it - see
+    feedback-js-float-equality-variance-check for the same underlying lesson
+    (a naive stat can be corrupted by the exact data it's meant to catch)."""
+    median = statistics.median(values)
+    abs_deviations = [abs(v - median) for v in values]
+    mad = statistics.median(abs_deviations)
+    if mad == 0:
+        # Every value equals the median (or all but a minority do) - can't
+        # form a ratio. Report zero scores rather than dividing by zero;
+        # a constant series has no meaningful notion of "how many MADs away."
+        return median, 0.0, [0.0] * len(values)
+    z_scores = [0.6745 * (v - median) / mad for v in values]
+    return median, mad, z_scores
+
+
+@app.get("/health-outliers", response_model=HealthOutliersResponse)
+def get_health_outliers(
+    metric: MetricName = Query(..., description="Metric field name to query"),
+    days: int = Query(30, gt=0, le=730, description="How many days back to query"),
+):
+    """Window: last `days` (default 30). Baseline: the same window's median
+    and MAD; |modified z| > 3.5 is an outlier. n: `point_count`.
+
+    Flag individual data points that are unusual relative to the rest of
+    the period, using the modified z-score (median + MAD based), not a
+    mean/SD-based z-score. MAD-based detection is robust to the outliers
+    themselves - a single extreme reading barely moves a median, but can
+    meaningfully inflate a standard deviation, which would make a mean/SD
+    z-score under-flag the very point it should catch."""
+    measurement = MEASUREMENT_BY_METRIC[metric]
+    points = query_influxdb(metric, measurement, days)
+
+    if not points:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
+    if len(points) < 4:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only {len(points)} data point(s) for {metric} in the last {days} days - need at least 4 to compute meaningful outlier scores.",
+        )
+
+    values = [p.value for p in points]
+    median, mad, z_scores = compute_modified_z_scores(values)
+
+    outliers = [
+        OutlierPoint(date=p.date, value=p.value, modified_z_score=round(z, 3))
+        for p, z in zip(points, z_scores)
+        if abs(z) > MODIFIED_Z_SCORE_THRESHOLD
+    ]
+    outliers.sort(key=lambda o: abs(o.modified_z_score), reverse=True)
+
+    is_sparse = len(points) < 7
+    quality_note = (
+        f"Only {len(points)} data points - outlier detection is less reliable with so few points." if is_sparse else None
+    )
+    if mad == 0:
+        quality_note = ((quality_note + " ") if quality_note else "") + f"{metric} had no variance (a constant value) in this period - outlier detection is undefined."
+
+    return HealthOutliersResponse(
+        metric=metric,
+        days=days,
+        point_count=len(points),
+        median=round(median, 2),
+        mad=round(mad, 4),
+        outliers=outliers,
+        is_sparse=is_sparse,
+        data_quality_note=quality_note,
+    )
+
+
+# Minimum distinct weekend/weekday occurrences required before a
+# weekday-vs-weekend comparison is considered meaningful, not just noise
+# from a handful of days. A "weekend effect" in RHR/HRV is a real published
+# finding in large wearable cohorts - but with only 1-2 weekends of data, a difference is as likely to
+# be sampling noise as a real pattern. Chosen as a real minimum rather than
+# the bare "can compute at all" floor used elsewhere (e.g. outliers' 4-point
+# floor), since day-of-week comparisons are more sensitive to small-N noise
+# than a plain trend/outlier check on the full series.
+WEEKEND_PATTERN_MIN_OCCURRENCES = 4
+
+
+class WeekendPatternResponse(BaseModel):
+    metric: str
+    days: int
+    weekday_mean: float
+    weekend_mean: float
+    weekday_point_count: int
+    weekend_point_count: int
+    percent_difference: float
+    direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference"]
+    smallest_worthwhile_change: Optional[float] = None
+
+
+@app.get("/health-weekend-pattern", response_model=WeekendPatternResponse)
+def get_health_weekend_pattern(
+    metric: MetricName = Query(..., description="Metric field name to query"),
+    days: int = Query(60, gt=0, le=730, description="How many days back to query"),
+):
+    """Window: last `days` (default 60). Baseline: the weekday mean. n:
+    `weekday_point_count` / `weekend_point_count`.
+
+    Compares a metric's weekday mean against its weekend mean (Saturday/
+    Sunday) over the window, classifying whether there's a real
+    weekend-vs-weekday difference. Published wearable-cohort research shows
+    a genuine, individually-detectable "weekend effect" in resting HR/HRV
+    (systematically different weekday vs weekend patterns, not attributable
+    to chance) - this tests for the same pattern in whichever metric is
+    requested. Uses the SAME Smallest Worthwhile Change threshold as
+    /health-trend (0.5 * SD of the weekday values, the larger/more-stable
+    group) rather than a flat percent band, for the same reason SWC is used
+    elsewhere: a naturally noisy metric needs a wider "no real difference"
+    band than a stable one. Requires at least
+    WEEKEND_PATTERN_MIN_OCCURRENCES distinct weekend AND weekday points -
+    below that, a difference is as likely to be small-sample noise as a
+    real pattern, so this 422s rather than reporting an unreliable split."""
+    measurement = MEASUREMENT_BY_METRIC[metric]
+    points = query_influxdb(metric, measurement, days)
+
+    if not points:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
+
+    weekday_values: list[float] = []
+    weekend_values: list[float] = []
+    for p in points:
+        # datetime.weekday(): Monday=0 ... Sunday=6. Saturday=5, Sunday=6.
+        if datetime.strptime(p.date, "%Y-%m-%d").weekday() >= 5:
+            weekend_values.append(p.value)
+        else:
+            weekday_values.append(p.value)
+
+    if len(weekday_values) < WEEKEND_PATTERN_MIN_OCCURRENCES or len(weekend_values) < WEEKEND_PATTERN_MIN_OCCURRENCES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {len(weekday_values)} weekday and {len(weekend_values)} weekend point(s) for {metric} "
+                f"in the last {days} days - need at least {WEEKEND_PATTERN_MIN_OCCURRENCES} of each to compare "
+                "reliably."
+            ),
+        )
+
+    weekday_mean = sum(weekday_values) / len(weekday_values)
+    weekend_mean = sum(weekend_values) / len(weekend_values)
+    percent_difference = round((weekend_mean - weekday_mean) / abs(weekday_mean) * 100, 2) if weekday_mean != 0 else 0.0
+
+    swc: Optional[float] = None
+    if len(weekday_values) >= 2:
+        swc = round(0.5 * statistics.stdev(weekday_values), 4)
+        stable_band_pct = (swc / abs(weekday_mean) * 100) if weekday_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
+    else:
+        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
+
+    if abs(percent_difference) < stable_band_pct:
+        direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference"] = "no_meaningful_difference"
+    elif percent_difference > 0:
+        direction = "higher_on_weekends"
+    else:
+        direction = "higher_on_weekdays"
+
+    return WeekendPatternResponse(
+        metric=metric,
+        days=days,
+        weekday_mean=round(weekday_mean, 2),
+        weekend_mean=round(weekend_mean, 2),
+        weekday_point_count=len(weekday_values),
+        weekend_point_count=len(weekend_values),
+        percent_difference=percent_difference,
+        direction=direction,
+        smallest_worthwhile_change=swc,
+    )
+
+
+# Sleep-timing regularity - sleep-timing VARIABILITY
+# (not just duration) independently predicts health outcomes (SRI/social-
+# jetlag literature). Uses SleepIntraday, a measurement none of this file's
+# other endpoints touch - every other sleep metric here (sleepTimeSeconds
+# etc.) is a duration from SleepSummary's daily mean, discarding the actual
+# clock-time boundaries entirely.
+#
+# Session boundaries (sleep onset / wake time) are derived ENTIRELY from
+# SleepIntraday.SleepStageLevel's own point-to-point gaps, NOT from
+# SleepSummary's row timestamp, which is unreliable as a wake-time anchor:
+# some dates have MULTIPLE SleepSummary rows (~1hr apart, with increasing
+# sleepTimeSeconds) that can be either Garmin re-summarizing a finished
+# session or genuinely long ongoing sleep. That means NEITHER "trust the earliest
+# row" NOR "trust the row with the longest duration" is a safe general
+# rule for picking SleepSummary's timestamp - real long sleep and a
+# re-summarization artifact can look identical from the summary rows
+# alone. Sidestepping the question entirely: a sleep SESSION is defined as
+# a maximal run of SleepStageLevel points where consecutive points are
+# never more than SLEEP_SESSION_GAP_HOURS apart - wake time is simply the
+# LAST point in that run, whatever it is, real extended sleep or not, and
+# sleep onset is the FIRST point in that run. SLEEP_SESSION_GAP_HOURS=4 is
+# chosen well above the largest normal within-session gap actually observed
+# (~2 hours, during a verified long-sleep session) but well
+# below the ~20-hour gap that separates two distinct calendar nights.
+SLEEP_SESSION_GAP_HOURS = 4
+SLEEP_REGULARITY_MIN_NIGHTS = 7
+
+
+class SleepRegularityResponse(BaseModel):
+    days: int
+    night_count: int
+    wake_time_std_minutes: float
+    sleep_onset_std_minutes: float
+    mean_wake_time_local: str
+    mean_sleep_onset_local: str
+    interpretation: Literal["consistent", "somewhat_irregular", "irregular"]
+
+
+def _minutes_since_local_midnight(dt_utc: datetime) -> float:
+    """Converts a UTC datetime to minutes-since-local-midnight, wrapping
+    times after midnight (e.g. 1am) to continue past 1440 rather than
+    resetting to a small number - a 1am wake time and an 11pm wake time are
+    ~2 hours apart, not ~22 hours apart, but naive minutes-since-midnight
+    would compute the latter. Anchors "midnight" to whichever day interpretation
+    keeps sleep-onset/wake times clustered together for THIS person's
+    typical schedule (assumes a normal, non-shift-work sleep pattern
+    roughly 9pm-noon local) - times before 3pm local are treated as
+    "after midnight," continuing the previous day's clock forward.
+
+    Uses zoneinfo with LOCAL_TZ explicitly, NOT bare .astimezone() - the
+    container's system timezone is UTC regardless of HEALTH_METRICS_TZ, so
+    .astimezone() with no argument is a no-op here, not a conversion to the
+    configured timezone. Every OTHER timezone-sensitive query in
+    this file uses tz('...') as an INFLUXQL clause (server-side conversion
+    by InfluxDB) rather than Python datetime conversion, which is why this
+    bug didn't already exist elsewhere - this is the first place doing
+    timezone math in Python itself."""
+    local_dt = dt_utc.astimezone(ZoneInfo(LOCAL_TZ))
+    minutes = local_dt.hour * 60 + local_dt.minute
+    if local_dt.hour < 15:  # before 3pm local - treat as "still the previous night"
+        minutes += 24 * 60
+    return minutes
+
+
+def _detect_sleep_sessions(days: int) -> list[tuple[datetime, datetime]]:
+    """Shared by /health-sleep-regularity and /health-body-battery-cycle -
+    queries real SleepIntraday.SleepStageLevel transitions and splits them
+    into sessions wherever the gap to the next point exceeds
+    SLEEP_SESSION_GAP_HOURS. Each session's first/last point are that
+    session's sleep onset/wake time. Returns [] if no SleepIntraday data
+    exists at all in the window (callers decide whether that's a 404)."""
+    query = (
+        f"SELECT SleepStageLevel FROM SleepIntraday WHERE SleepStageLevel >= 0 "
+        f"AND time > now()-{days}d ORDER BY time ASC"
+    )
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    if not series:
+        return []
+
+    points = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t, _ in series[0]["values"]]
+
+    sessions: list[tuple[datetime, datetime]] = []
+    session_start = points[0]
+    prev_point = points[0]
+    for p in points[1:]:
+        if (p - prev_point) > timedelta(hours=SLEEP_SESSION_GAP_HOURS):
+            sessions.append((session_start, prev_point))
+            session_start = p
+        prev_point = p
+    sessions.append((session_start, prev_point))
+    return sessions
+
+
+@app.get("/health-sleep-regularity", response_model=SleepRegularityResponse)
+def get_health_sleep_regularity(
+    days: int = Query(30, gt=0, le=180, description="How many days back to query"),
+):
+    """Computes how consistent sleep onset/wake TIMING is (not duration) -
+    the standard deviation of wake time and sleep-onset time, both
+    expressed as minutes-since-local-midnight (wrapped for an overnight
+    schedule - see _minutes_since_local_midnight). A smaller SD means more
+    consistent timing. interpretation bands (not SWC-based, since there's
+    no prior-period baseline to compare against here, just an absolute
+    consistency measure): <=30min SD = consistent, <=60min = somewhat
+    irregular, >60min = irregular - these are a reasonable starting point,
+    not a specific literature-sourced cutoff."""
+    sessions = _detect_sleep_sessions(days)
+    if not sessions:
+        raise HTTPException(status_code=404, detail=f"No SleepIntraday stage data found in the last {days} days.")
+
+    if len(sessions) < SLEEP_REGULARITY_MIN_NIGHTS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {len(sessions)} distinct sleep session(s) in the last {days} days - "
+                f"need at least {SLEEP_REGULARITY_MIN_NIGHTS} to compute meaningful regularity."
+            ),
+        )
+
+    onset_minutes = [_minutes_since_local_midnight(onset) for onset, _ in sessions]
+    wake_minutes = [_minutes_since_local_midnight(wake) for _, wake in sessions]
+
+    wake_std = round(statistics.stdev(wake_minutes), 1) if len(wake_minutes) >= 2 else 0.0
+    onset_std = round(statistics.stdev(onset_minutes), 1) if len(onset_minutes) >= 2 else 0.0
+
+    worse_std = max(wake_std, onset_std)
+    if worse_std <= 30:
+        interpretation: Literal["consistent", "somewhat_irregular", "irregular"] = "consistent"
+    elif worse_std <= 60:
+        interpretation = "somewhat_irregular"
+    else:
+        interpretation = "irregular"
+
+    def _minutes_to_local_clock(mean_minutes: float) -> str:
+        """Formats a mean minutes-since-midnight value back into a
+        readable HH:MM, unwrapping the +24h shift applied for post-midnight
+        times."""
+        wrapped = mean_minutes % (24 * 60)
+        return f"{int(wrapped // 60):02d}:{int(wrapped % 60):02d}"
+
+    return SleepRegularityResponse(
+        days=days,
+        night_count=len(sessions),
+        wake_time_std_minutes=wake_std,
+        sleep_onset_std_minutes=onset_std,
+        mean_wake_time_local=_minutes_to_local_clock(sum(wake_minutes) / len(wake_minutes)),
+        mean_sleep_onset_local=_minutes_to_local_clock(sum(onset_minutes) / len(onset_minutes)),
+        interpretation=interpretation,
+    )
+
+
+# Threshold-crossing count, inspired by Google's PHIA
+# paper (Nature Communications, "Transforming wearable data into personal
+# health insights using large language model agents") - their objective-
+# query benchmark's canonical example was literally "On how many of the
+# last seven days did I exceed 5000 steps?", a query SHAPE none of this
+# file's existing endpoints answer: every other endpoint asks "what's the
+# trend/outlier/correlation," not "how consistently am I clearing a bar I
+# care about" (a step goal, a sleep-duration target, a resting-HR ceiling).
+class ThresholdCountResponse(BaseModel):
+    metric: str
+    days: int
+    threshold: float
+    direction: Literal["at_least", "at_most"]
+    point_count: int
+    days_meeting_threshold: int
+    percent_meeting_threshold: float
+    dates_meeting_threshold: list[str]
+
+
+@app.get("/health-threshold-count", response_model=ThresholdCountResponse)
+def get_health_threshold_count(
+    metric: MetricName = Query(..., description="Metric field name to query"),
+    days: int = Query(30, gt=0, le=730, description="How many days back to query"),
+    threshold: float = Query(..., description="The value to compare each day's reading against"),
+    direction: Literal["at_least", "at_most"] = Query(
+        "at_least", description="'at_least' counts days >= threshold, 'at_most' counts days <= threshold"
+    ),
+):
+    """Window: last `days` (default 30). Baseline: none (caller's threshold).
+    n: `point_count` (days with data), of which `days_meeting_threshold`.
+
+    Counts how many days in the window meet a caller-specified threshold
+    - e.g. "how many of the last 30 days was resting HR at most 55" or "how
+    many nights did I get at least 7 hours of sleep." Unlike every other
+    endpoint here, the threshold is NOT derived from the data itself (no
+    baseline/SWC/z-score) - it's a plain literal the caller supplies,
+    matching how a person actually thinks about a personal goal or limit
+    ("under 55bpm," "at least 7 hours"), not a statistical concept."""
+    measurement = MEASUREMENT_BY_METRIC[metric]
+    points = query_influxdb(metric, measurement, days)
+
+    if not points:
+        raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
+
+    if direction == "at_least":
+        matching = [p for p in points if p.value >= threshold]
+    else:
+        matching = [p for p in points if p.value <= threshold]
+
+    return ThresholdCountResponse(
+        metric=metric,
+        days=days,
+        threshold=threshold,
+        direction=direction,
+        point_count=len(points),
+        days_meeting_threshold=len(matching),
+        percent_meeting_threshold=round(len(matching) / len(points) * 100, 1),
+        dates_meeting_threshold=[p.date for p in matching],
+    )
+
+
+# Active-vs-rest-day comparison - the second gap surfaced
+# by the PHIA paper: their open-ended query benchmark includes "Do I get
+# better sleep after exercising?", a query shape none of this file's
+# existing endpoints answer. /health-correlation compares two CONTINUOUS
+# series to each other; this compares an OUTCOME metric's mean between two
+# GROUPS of days (active vs. rest), which is the same statistical shape as
+# /health-weekend-pattern (weekday vs. weekend) - reuses that pattern
+# (median-split instead of calendar-day-split, SWC-based significance
+# instead of a flat percent band) rather than inventing new machinery.
+#
+# "Active day" is defined RELATIVE TO THIS PERSON'S OWN data (above-median
+# activeKilocalories) rather than a fixed calorie threshold - matches the
+# personal-baseline philosophy already used by the readiness index and
+# baseline-deviation endpoints, since a fixed number wouldn't fit every
+# fitness level.
+ACTIVE_REST_MIN_DAYS_PER_GROUP = 4  # same reasoning as WEEKEND_PATTERN_MIN_OCCURRENCES
+
+
+class ActiveRestComparisonResponse(BaseModel):
+    outcome_metric: str
+    days: int
+    lag_days: int
+    active_day_threshold_kcal: float
+    active_day_count: int
+    rest_day_count: int
+    active_day_mean: float
+    rest_day_mean: float
+    percent_difference: float
+    direction: Literal["higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference"]
+    smallest_worthwhile_change: Optional[float] = None
+
+
+@app.get("/health-active-rest-comparison", response_model=ActiveRestComparisonResponse)
+def get_health_active_rest_comparison(
+    outcome_metric: MetricName = Query(..., description="Metric to compare between active and rest days"),
+    days: int = Query(30, gt=0, le=730, description="How many days back to query"),
+    lag_days: int = Query(
+        0, ge=0, le=3, description="0 = same calendar day, 1 = the day AFTER activity (e.g. sleep quality the night after exercising)"
+    ),
+):
+    """Window: last `days` (default 30). Baseline: the rest-day mean. n:
+    `active_day_count` / `rest_day_count`.
+
+    Compares outcome_metric's mean on above-median-activity days
+    ("active") vs at-or-below-median days ("rest"), e.g. "do I sleep
+    better after exercising" -> outcome_metric=sleepScore, lag_days=1.
+    "Active" is defined by a median split of activeKilocalories over the
+    SAME window (not a fixed calorie number), since a fixed threshold
+    wouldn't fit every fitness level. Uses the same SWC-based
+    "is this a real difference" logic as /health-weekend-pattern rather
+    than a flat percent band. Requires at least
+    ACTIVE_REST_MIN_DAYS_PER_GROUP distinct days in EACH group after
+    applying the lag, or 422s."""
+    activity_points = query_influxdb("activeKilocalories", MEASUREMENT_BY_METRIC["activeKilocalories"], days)
+    if not activity_points:
+        raise HTTPException(status_code=404, detail=f"No activeKilocalories data found in the last {days} days.")
+
+    activity_values = sorted(p.value for p in activity_points)
+    median_kcal = statistics.median(activity_values)
+
+    active_dates = {p.date for p in activity_points if p.value > median_kcal}
+    rest_dates = {p.date for p in activity_points if p.value <= median_kcal}
+
+    if lag_days > 0:
+        active_dates = {(datetime.strptime(d, "%Y-%m-%d").date() + timedelta(days=lag_days)).isoformat() for d in active_dates}
+        rest_dates = {(datetime.strptime(d, "%Y-%m-%d").date() + timedelta(days=lag_days)).isoformat() for d in rest_dates}
+
+    outcome_measurement = MEASUREMENT_BY_METRIC[outcome_metric]
+    # Query a slightly wider window than the activity data to make sure the
+    # lag-shifted outcome dates (which can land after the activity window's
+    # own end) are actually covered.
+    outcome_points = query_influxdb(outcome_metric, outcome_measurement, days + lag_days)
+    if not outcome_points:
+        raise HTTPException(status_code=404, detail=f"No data found for {outcome_metric} in the last {days} days.")
+
+    outcome_by_date = {p.date: p.value for p in outcome_points}
+    active_values = [outcome_by_date[d] for d in active_dates if d in outcome_by_date]
+    rest_values = [outcome_by_date[d] for d in rest_dates if d in outcome_by_date]
+
+    if len(active_values) < ACTIVE_REST_MIN_DAYS_PER_GROUP or len(rest_values) < ACTIVE_REST_MIN_DAYS_PER_GROUP:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {len(active_values)} active-day and {len(rest_values)} rest-day point(s) with "
+                f"matching {outcome_metric} data - need at least {ACTIVE_REST_MIN_DAYS_PER_GROUP} of each "
+                "to compare reliably."
+            ),
+        )
+
+    active_mean = sum(active_values) / len(active_values)
+    rest_mean = sum(rest_values) / len(rest_values)
+    percent_difference = round((active_mean - rest_mean) / abs(rest_mean) * 100, 2) if rest_mean != 0 else 0.0
+
+    swc: Optional[float] = None
+    if len(rest_values) >= 2:
+        swc = round(0.5 * statistics.stdev(rest_values), 4)
+        stable_band_pct = (swc / abs(rest_mean) * 100) if rest_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
+    else:
+        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
+
+    if abs(percent_difference) < stable_band_pct:
+        direction: Literal["higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference"] = "no_meaningful_difference"
+    elif percent_difference > 0:
+        direction = "higher_after_active_days"
+    else:
+        direction = "higher_after_rest_days"
+
+    return ActiveRestComparisonResponse(
+        outcome_metric=outcome_metric,
+        days=days,
+        lag_days=lag_days,
+        active_day_threshold_kcal=round(median_kcal, 1),
+        active_day_count=len(active_values),
+        rest_day_count=len(rest_values),
+        active_day_mean=round(active_mean, 2),
+        rest_day_mean=round(rest_mean, 2),
+        percent_difference=percent_difference,
+        direction=direction,
+        smallest_worthwhile_change=swc,
+    )
+
+
+# Circadian rest-activity rhythm (nonparametric actigraphy analysis).
+# Genuinely different from /health-sleep-regularity: that measures
+# WHEN sleep starts/ends (a scalar time-of-day), this measures the SHAPE of
+# the whole 24h activity pattern - two days with identical total steps can
+# have very different fragmentation/consistency. Uses StepsIntraday
+# directly (15-min resolution) rather than query_influxdb()'s daily GROUP BY time(1d),
+# since this needs the intraday shape, not a daily total.
+#
+# Formulas verified against the actual R source (not just prose
+# descriptions, which were ambiguous/inconsistent across sources) from
+# tscnlab/LightLogR (github.com/tscnlab/LightLogR/blob/main/R/
+# metric_interdaily_stability.R and metric_intradaily_variability.R),
+# citing Van Someren et al. 1999 (Chronobiology International). Both IS
+# and IV are computed on ONE pooled hourly-mean series across the whole
+# multi-day window (not per-day-then-averaged) - this is IS/IV's actual
+# defining structural difference. Population variance (divide by N, not
+# N-1) is Van Someren's original convention, matching this file's other
+# variance-based stats. RA (relative amplitude) is DIFFERENT - real-world
+# literature confirms M10/L5 are computed PER CALENDAR DAY, then averaged
+# across days (unlike IS/IV's single pooled series).
+CIRCADIAN_RHYTHM_MIN_DAYS = 3
+
+
+class CircadianRhythmResponse(BaseModel):
+    days: int
+    day_count: int
+    interdaily_stability: float
+    intradaily_variability: float
+    relative_amplitude: Optional[float] = None
+    interpretation: str
+
+
+@app.get("/health-circadian-rhythm", response_model=CircadianRhythmResponse)
+def get_health_circadian_rhythm(
+    days: int = Query(14, gt=0, le=90, description="How many days back to query"),
+):
+    """Nonparametric circadian rest-activity rhythm analysis (Van Someren
+    et al. 1999) from real 15-min StepsIntraday data - Interdaily Stability
+    (IS, how similar the 24h activity pattern is day-to-day; 0=noise,
+    1=perfectly stable), Intradaily Variability (IV, how fragmented
+    activity is within a day; ~0=smooth sine-wave-like pattern, ~2=random
+    noise), and Relative Amplitude (RA, (M10-L5)/(M10+L5) - the contrast
+    between the 10 most-active and 5 least-active hours each day, averaged
+    across days; higher = more robust day/night distinction). Requires at
+    least CIRCADIAN_RHYTHM_MIN_DAYS full calendar days of StepsIntraday
+    data, or 422s - IS specifically is undefined/meaningless with only one
+    day of data (see Van Someren et al.)."""
+    query = (
+        f"SELECT StepsCount FROM StepsIntraday WHERE time > now()-{days}d ORDER BY time ASC"
+    )
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    if not series:
+        raise HTTPException(status_code=404, detail=f"No StepsIntraday data found in the last {days} days.")
+
+    # Bucket raw 15-min points into hourly sums (steps accumulated that
+    # hour), keyed by the full hour timestamp (for the pooled IS/IV series)
+    # AND separately by (date, hour-of-day) for RA's per-day M10/L5.
+    hourly_by_timestamp: dict[datetime, float] = {}
+    for time_str, steps in series[0]["values"]:
+        if steps is None:
+            continue
+        dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
+        hour_bucket = dt.replace(minute=0, second=0, microsecond=0)
+        hourly_by_timestamp[hour_bucket] = hourly_by_timestamp.get(hour_bucket, 0.0) + steps
+
+    sorted_hours = sorted(hourly_by_timestamp.keys())
+    hourly_values = [hourly_by_timestamp[h] for h in sorted_hours]
+    n = len(hourly_values)
+
+    day_count = len({h.date() for h in sorted_hours})
+    if day_count < CIRCADIAN_RHYTHM_MIN_DAYS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {day_count} distinct day(s) of StepsIntraday data in the last {days} days - "
+                f"need at least {CIRCADIAN_RHYTHM_MIN_DAYS} for meaningful circadian rhythm analysis."
+            ),
+        )
+
+    grand_mean = sum(hourly_values) / n
+    var_total = sum((v - grand_mean) ** 2 for v in hourly_values) / n
+
+    # Interdaily Stability: average each hour-of-day (0-23) ACROSS all
+    # days into one 24-value "average day," then take the variance of
+    # THAT relative to the grand mean, divided by the total variance.
+    by_hour_of_day: dict[int, list[float]] = {}
+    for h, v in zip(sorted_hours, hourly_values):
+        by_hour_of_day.setdefault(h.hour, []).append(v)
+    avg_day = [sum(vals) / len(vals) for vals in by_hour_of_day.values()]
+    p = len(avg_day)
+    var_avg_day = sum((v - grand_mean) ** 2 for v in avg_day) / p
+    interdaily_stability = round(var_avg_day / var_total, 4) if var_total > 0 else 0.0
+
+    # Intradaily Variability: variance of consecutive hourly DIFFERENCES
+    # (across the whole pooled series, ignoring day boundaries - a diff
+    # spanning midnight into the next day is intentional, matching the
+    # reference implementation exactly), divided by total variance.
+    diffs = [hourly_values[i] - hourly_values[i - 1] for i in range(1, n)]
+    var_diffs = sum(d ** 2 for d in diffs) / (n - 1)
+    intradaily_variability = round(var_diffs / var_total, 4) if var_total > 0 else 0.0
+
+    # Relative Amplitude: M10/L5 computed PER CALENDAR DAY (a 10-hour and
+    # a 5-hour contiguous window, stepped hourly, over that day's 24
+    # hourly values only), then averaged across days - confirmed this is
+    # the real convention (distinct from IS/IV's single pooled series).
+    by_date: dict = {}
+    for h, v in zip(sorted_hours, hourly_values):
+        by_date.setdefault(h.date(), {})[h.hour] = v
+
+    daily_ra: list[float] = []
+    for date, hours in by_date.items():
+        if len(hours) < 24:
+            continue  # partial day (first/last day in window) - skip for RA
+        day_values = [hours[hh] for hh in range(24)]
+        m10 = max(sum(day_values[i:i + 10]) / 10 for i in range(0, 24 - 10 + 1))
+        l5 = min(sum(day_values[i:i + 5]) / 5 for i in range(0, 24 - 5 + 1))
+        if (m10 + l5) > 0:
+            daily_ra.append((m10 - l5) / (m10 + l5))
+
+    relative_amplitude = round(sum(daily_ra) / len(daily_ra), 4) if daily_ra else None
+
+    if interdaily_stability >= 0.6:
+        stability_note = "a very consistent day-to-day activity pattern"
+    elif interdaily_stability >= 0.4:
+        stability_note = "a moderately consistent day-to-day activity pattern"
+    else:
+        stability_note = "a less consistent day-to-day activity pattern"
+    interpretation = (
+        f"{stability_note} (IS={interdaily_stability}), with "
+        f"{'low' if intradaily_variability < 0.5 else 'moderate' if intradaily_variability < 1.0 else 'high'} "
+        f"within-day fragmentation (IV={intradaily_variability})."
+    )
+
+    return CircadianRhythmResponse(
+        days=days,
+        day_count=day_count,
+        interdaily_stability=interdaily_stability,
+        intradaily_variability=intradaily_variability,
+        relative_amplitude=relative_amplitude,
+        interpretation=interpretation,
+    )
+
+
+# Body Battery drain/charge slope.
+# Rather than a single daily max/min Body Battery scalar, tracks the RATE
+# of overnight recharge and daytime drain separately - a self-referential
+# "is my recovery keeping pace with my drain" signal, invisible to a daily
+# min/max. Deliberately framed as tracking the wearer's own trend over
+# time, not a claim about Body Battery's absolute accuracy - independent
+# validation of Body Battery against ECG-based HRV found only moderate
+# agreement, so absolute values here are treated as directional, same
+# caveat this file already applies to other Garmin-derived scores.
+#
+# Reuses _detect_sleep_sessions (the same real SleepIntraday-based
+# detection already verified for /health-sleep-regularity) to define
+# exactly when "overnight" starts/ends each night, rather than inferring
+# it from Body Battery's own min/max, since Body Battery's own peak/trough don't necessarily land exactly at
+# sleep onset/wake (e.g. a person might still be dropping before actually
+# falling asleep).
+BODY_BATTERY_MIN_NIGHTS = 5
+
+
+class BodyBatteryCycleResponse(BaseModel):
+    days: int
+    night_count: int
+    mean_overnight_charge_rate: float  # Body Battery points gained per hour of sleep
+    mean_daytime_drain_rate: float  # Body Battery points lost per hour awake
+    charge_to_drain_ratio: float
+    interpretation: str
+
+
+@app.get("/health-body-battery-cycle", response_model=BodyBatteryCycleResponse)
+def get_health_body_battery_cycle(
+    days: int = Query(30, gt=0, le=90, description="How many days back to query"),
+):
+    """For each detected sleep session (see _detect_sleep_sessions), finds
+    the closest real BodyBatteryIntraday reading to sleep onset and to
+    wake time, then computes: overnight charge rate (points gained per
+    hour between onset and wake) and daytime drain rate (points lost per
+    hour between one night's wake and the NEXT night's onset). A
+    charge_to_drain_ratio below 1.0 means recovery isn't keeping pace with
+    daytime drain, on average, over the window - informational, not a
+    clinical claim (Body Battery's own absolute accuracy has only moderate
+    independent validation). Requires at least BODY_BATTERY_MIN_NIGHTS
+    sessions with both a valid charge AND drain measurement, or 422s."""
+    sessions = _detect_sleep_sessions(days)
+    if not sessions:
+        raise HTTPException(status_code=404, detail=f"No SleepIntraday stage data found in the last {days} days.")
+
+    query = f"SELECT BodyBatteryLevel FROM BodyBatteryIntraday WHERE time > now()-{days + 1}d ORDER BY time ASC"
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    if not series:
+        raise HTTPException(status_code=404, detail=f"No BodyBatteryIntraday data found in the last {days} days.")
+
+    bb_points = [
+        (datetime.fromisoformat(t.replace("Z", "+00:00")), v) for t, v in series[0]["values"] if v is not None
+    ]
+
+    def _closest_value(target: datetime) -> Optional[float]:
+        # BodyBatteryIntraday samples every ~3 min - a real match should
+        # always be within a few minutes; a large gap (>30 min) means no
+        # trustworthy reading exists near this timestamp.
+        best = min(bb_points, key=lambda p: abs((p[0] - target).total_seconds()), default=None)
+        if best is None or abs((best[0] - target).total_seconds()) > 1800:
+            return None
+        return best[1]
+
+    charge_rates: list[float] = []
+    drain_rates: list[float] = []
+    for i, (onset, wake) in enumerate(sessions):
+        value_at_onset = _closest_value(onset)
+        value_at_wake = _closest_value(wake)
+        sleep_hours = (wake - onset).total_seconds() / 3600
+        if value_at_onset is not None and value_at_wake is not None and sleep_hours > 0:
+            charge_rates.append((value_at_wake - value_at_onset) / sleep_hours)
+
+        if i + 1 < len(sessions):
+            next_onset = sessions[i + 1][0]
+            awake_hours = (next_onset - wake).total_seconds() / 3600
+            value_at_next_onset = _closest_value(next_onset)
+            if value_at_wake is not None and value_at_next_onset is not None and awake_hours > 0:
+                drain_rates.append((value_at_wake - value_at_next_onset) / awake_hours)
+
+    if len(charge_rates) < BODY_BATTERY_MIN_NIGHTS or len(drain_rates) < BODY_BATTERY_MIN_NIGHTS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {len(charge_rates)} night(s) with a valid charge rate and {len(drain_rates)} with a "
+                f"valid drain rate - need at least {BODY_BATTERY_MIN_NIGHTS} of each to compare reliably."
+            ),
+        )
+
+    mean_charge = sum(charge_rates) / len(charge_rates)
+    mean_drain = sum(drain_rates) / len(drain_rates)
+    ratio = round(mean_charge / abs(mean_drain), 3) if mean_drain != 0 else 0.0
+
+    if ratio >= 1.1:
+        interpretation = "Overnight recovery is outpacing daytime drain, on average, over this window."
+    elif ratio >= 0.9:
+        interpretation = "Overnight recovery is roughly keeping pace with daytime drain, on average, over this window."
+    else:
+        interpretation = (
+            "Overnight recovery is not fully keeping pace with daytime drain, on average, over this window - "
+            "worth noting if it persists, though this isn't a clinical measurement."
+        )
+
+    return BodyBatteryCycleResponse(
+        days=days,
+        night_count=len(charge_rates),
+        mean_overnight_charge_rate=round(mean_charge, 2),
+        mean_daytime_drain_rate=round(mean_drain, 2),
+        charge_to_drain_ratio=ratio,
+        interpretation=interpretation,
+    )
+
+
+# Heart Rate Recovery (HRR). garmin-fetch-data parses recorded-activity FIT
+# files into InfluxDB's ActivityGPS measurement at whatever resolution the
+# watch recorded (typically 1-second HR). HR recovery after peak exertion
+# is a widely used fitness marker in exercise science (e.g. Cole et al.
+# 1999, NEJM). This reports the measured drop as a fitness trend for the
+# wearer to compare against their own history - it is not a clinical
+# exercise test and makes no risk assessment.
+#
+# HONEST LIMITATION, not hidden: the standard protocol measures recovery
+# exactly 60s after exercise STOPS. In everyday recordings peak HR often
+# happens near the END of the recording, so there's often only a SHORT
+# post-peak tail captured before the activity recording ends - not always
+# a full 60 seconds. Rather than requiring a fixed 60s window (which would
+# return nothing for many real activities) or
+# silently claiming 60s when less was actually captured, this reports
+# whatever recovery window the recording actually has, with the REAL
+# elapsed seconds stated explicitly. Recording an extra 60-90s of standing
+# rest before stopping a future activity (a behavior change, not a
+# software fix) is what would give this a full 60s window going forward.
+HRR_MIN_RECOVERY_SECONDS = 20  # too short a captured window isn't a meaningful recovery measurement at all
+
+
+class HeartRateRecoveryResponse(BaseModel):
+    activity_id: str
+    activity_date: str
+    peak_hr: float
+    recovery_hr: float
+    hr_drop: float
+    seconds_of_recovery_captured: float
+    is_full_60s_window: bool
+    interpretation: str
+
+
+@app.get("/health-heart-rate-recovery", response_model=HeartRateRecoveryResponse)
+def get_health_heart_rate_recovery(
+    activity_id: Optional[str] = Query(
+        None, description="Specific ActivityID to analyze - defaults to the most recent recorded activity with HR data"
+    ),
+):
+    """Computes heart rate recovery from peak HR to the lowest HR reached
+    before the recorded activity ends, using real per-second HeartRate
+    data from InfluxDB's ActivityGPS measurement (populated by
+    garmin-fetch-data's FIT file parsing for recorded activities). See the
+    module comment above for why this reports the ACTUAL recovery window
+    captured (which may be less than 60s) rather than assuming a fixed
+    window. 404s if no ActivityGPS data exists at all, or for the
+    requested activity_id specifically."""
+    if activity_id:
+        id_query = f"SHOW TAG VALUES FROM ActivityGPS WITH KEY = \"ActivityID\" WHERE \"ActivityID\" = '{activity_id}'"
+    else:
+        id_query = "SHOW TAG VALUES FROM ActivityGPS WITH KEY = \"ActivityID\""
+
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": id_query}, timeout=15)
+        resp.raise_for_status()
+        id_data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    id_series = id_data.get("results", [{}])[0].get("series")
+    if not id_series:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No ActivityGPS data found{f' for activity_id={activity_id}' if activity_id else ''}.",
+        )
+    activity_ids = [v for _, v in id_series[0]["values"]]
+
+    if activity_id:
+        target_id = activity_id
+    else:
+        # No explicit ordering info in SHOW TAG VALUES - find whichever
+        # activity has the most recent timestamp directly.
+        latest_ts = None
+        target_id = activity_ids[0]
+        for aid in activity_ids:
+            ts_query = f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{aid}' ORDER BY time DESC LIMIT 1"
+            ts_resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": ts_query}, timeout=15)
+            ts_series = ts_resp.json().get("results", [{}])[0].get("series")
+            if ts_series:
+                ts = datetime.fromisoformat(ts_series[0]["values"][0][0].replace("Z", "+00:00"))
+                if latest_ts is None or ts > latest_ts:
+                    latest_ts = ts
+                    target_id = aid
+
+    hr_query = f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{target_id}' ORDER BY time ASC"
+    hr_resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": hr_query}, timeout=15)
+    hr_series = hr_resp.json().get("results", [{}])[0].get("series")
+    if not hr_series:
+        raise HTTPException(status_code=404, detail=f"No HeartRate data found for activity_id={target_id}.")
+
+    points = [
+        (datetime.fromisoformat(t.replace("Z", "+00:00")), v)
+        for t, v in hr_series[0]["values"]
+        if v is not None
+    ]
+    if not points:
+        raise HTTPException(status_code=404, detail=f"No valid HeartRate readings for activity_id={target_id}.")
+
+    peak_time, peak_hr = max(points, key=lambda p: p[1])
+    tail = [(t, v) for t, v in points if t >= peak_time]
+    recovery_time, recovery_hr = min(tail, key=lambda p: p[1])
+    seconds_captured = (recovery_time - peak_time).total_seconds()
+
+    if seconds_captured < HRR_MIN_RECOVERY_SECONDS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Only {seconds_captured:.0f}s of recovery captured after peak HR for activity_id={target_id} - "
+                f"need at least {HRR_MIN_RECOVERY_SECONDS}s for a meaningful measurement. Leaving the activity "
+                "recording for an extra 60-90s of standing rest before stopping would capture a real recovery window."
+            ),
+        )
+
+    hr_drop = round(peak_hr - recovery_hr, 1)
+    is_full_60s = seconds_captured >= 60
+
+    if is_full_60s:
+        note = f"a full 60+ second recovery window was captured ({seconds_captured:.0f}s)"
+    else:
+        note = (
+            f"only {seconds_captured:.0f}s of recovery was captured before the activity recording ended - "
+            "this is a partial window, not the standard 60-second measurement"
+        )
+    interpretation = f"Heart rate dropped {hr_drop:.0f} bpm from peak ({peak_hr:.0f}) - {note}."
+
+    return HeartRateRecoveryResponse(
+        activity_id=target_id,
+        activity_date=peak_time.date().isoformat(),
+        peak_hr=peak_hr,
+        recovery_hr=recovery_hr,
+        hr_drop=hr_drop,
+        seconds_of_recovery_captured=round(seconds_captured, 0),
+        is_full_60s_window=is_full_60s,
+        interpretation=interpretation,
+    )
+
+
+@app.get("/health-metric", response_model=HealthMetricResponse)
+def get_health_metric(
+    metric: MetricName = Query(..., description="Metric field name to query"),
+    days: int = Query(..., gt=0, le=730, description="How many days back to query"),
+    long_window_days: Optional[int] = Query(
+        None,
+        gt=0,
+        le=730,
+        description=(
+            "Optional. If set (and greater than `days`), also computes the mean over this "
+            "longer window as a more stable baseline - a short window's own mean can shift "
+            "meaningfully just from sampling variance, so comparing against a longer-window "
+            "mean distinguishes a real recent shift from short-window noise."
+        ),
+    ),
+):
+    """Window: last `days` (required), optionally also `long_window_days`.
+    Baseline: none (descriptive). n: `point_count` (`long_window_point_count`).
+
+    Query a health metric over a date range. Returns real min/max/mean/latest
+    values with dates from InfluxDB - not a paraphrase of a document. Also
+    flags staleness (data older than expected) and sparsity (fewer points
+    than expected for this measurement's normal cadence) so a stale/thin
+    result isn't reported with false confidence."""
+    return build_health_metric_response(metric, days, long_window_days)
+
+
+# One representative metric per health area (vitals, sleep, recovery,
+# fitness) - gives a single-call snapshot instead of requiring 5+ separate
+# tool calls, which also reduces the chance of a small local LLM skipping a
+# tool call it needed.
+SUMMARY_METRICS = [
+    "restingHeartRate",
+    "sleepTimeSeconds",
+    "sleepScore",
+    "avgOvernightHrv",
+    "restStressPercentage",
+    "VO2_max_value",
+]
+
+
+class HealthSummaryResponse(BaseModel):
+    days: int
+    generated_at: str
+    metrics: dict[str, HealthMetricResponse]
+    errors: dict[str, str]
+
+
+@app.get("/health-summary", response_model=HealthSummaryResponse)
+def get_health_summary(
+    days: int = Query(7, gt=0, le=730, description="How many days back to query for each metric"),
+):
+    """Window: last `days` (default 7) for every metric. Baseline: none
+    (descriptive). n: each metric's `point_count` inside `metrics`.
+
+    One call returning a snapshot of key wellness metrics (resting HR,
+    sleep duration/score, HRV, stress, VO2 max) instead of requiring a separate tool call per metric. A single
+    metric failing (e.g. no data in range) is recorded in `errors` and
+    excluded from `metrics`, rather than failing the whole request."""
+    metrics: dict[str, HealthMetricResponse] = {}
+    errors: dict[str, str] = {}
+
+    for metric in SUMMARY_METRICS:
+        try:
+            metrics[metric] = build_health_metric_response(metric, days)
+        except HTTPException as e:
+            errors[metric] = e.detail
+        except Exception as e:  # noqa: BLE001 - one bad metric must not break the whole summary
+            errors[metric] = str(e)
+
+    return HealthSummaryResponse(
+        days=days,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        metrics=metrics,
+        errors=errors,
+    )
+
+
+class AnnotationRequest(BaseModel):
+    text: str
+    date: Optional[str] = None  # YYYY-MM-DD; defaults to now
+
+
+class AnnotationResponse(BaseModel):
+    success: bool
+    text: str
+    timestamp: str
+
+
+class AnnotationsListResponse(BaseModel):
+    days: int
+    annotations: list[dict]
+
+
+def escape_influx_string_field(value: str) -> str:
+    """Line-protocol string field values need backslash and double-quote
+    escaping - unescaped user text like 'started "keto" diet' would
+    otherwise silently truncate or corrupt the write."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+@app.post("/annotation", response_model=AnnotationResponse)
+def create_annotation(req: AnnotationRequest):
+    """Log an intervention/context annotation ("started medication X",
+    "travel week", "changed sleep schedule") into InfluxDB's
+    HealthAnnotations measurement. Without these markers, n-of-1 trend data
+    can't separate an intervention effect from drift. Written to InfluxDB
+    (not a local file) so Grafana can draw them as vertical annotation
+    lines across every chart (add an annotation query on HealthAnnotations)."""
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Annotation text must not be empty.")
+    if len(text) > 500:
+        raise HTTPException(status_code=422, detail="Annotation text too long (max 500 chars).")
+
+    if req.date is not None:
+        try:
+            # Anchor a date-only annotation at noon local time so it lands
+            # unambiguously on that calendar day regardless of tz bucketing.
+            local_noon = datetime.strptime(req.date, "%Y-%m-%d").replace(hour=12)
+            ts = local_noon.astimezone(timezone.utc) if local_noon.tzinfo else local_noon.replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Invalid date '{req.date}' - expected YYYY-MM-DD.")
+    else:
+        ts = datetime.now(timezone.utc)
+
+    ts_ns = int(ts.timestamp() * 1_000_000_000)
+    if req.date is not None:
+        # InfluxDB keeps one point per (measurement, tags, timestamp): every
+        # date-only annotation for a day lands on the same noon timestamp, so
+        # a second one would silently overwrite the first. A sub-second
+        # offset keeps them distinct and still on that day.
+        ts_ns += time.time_ns() % 1_000_000_000
+    line = f'HealthAnnotations text="{escape_influx_string_field(text)}" {ts_ns}'
+    try:
+        resp = requests.post(f"{INFLUXDB_URL}/write", params={**INFLUX_PARAMS}, data=line, timeout=15)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB write failed: {e}")
+
+    return AnnotationResponse(success=True, text=text, timestamp=ts.isoformat())
+
+
+@app.get("/annotations", response_model=AnnotationsListResponse)
+def list_annotations(
+    days: int = Query(30, gt=0, le=730, description="How many days back to list annotations"),
+):
+    """List intervention/context annotations logged in the last N days."""
+    query = f"SELECT text FROM HealthAnnotations WHERE time > now()-{days}d"
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": query}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    annotations = []
+    if series:
+        for time_str, text in series[0]["values"]:
+            annotations.append({"timestamp": time_str, "date": time_str[:10], "text": text})
+
+    return AnnotationsListResponse(days=days, annotations=annotations)
+
+
+# Broader metric set than SUMMARY_METRICS: the data summary is meant to be
+# a comprehensive record you can bring to an appointment or share with a
+# coach, so it uses the fuller set rather than the short snapshot list.
+DATA_SUMMARY_METRICS = [
+    ("restingHeartRate", "Resting Heart Rate", "bpm"),
+    ("maxHeartRate", "Max Heart Rate", "bpm"),
+    ("minHeartRate", "Min Heart Rate", "bpm"),
+    ("sleepTimeSeconds", "Sleep Duration", "sec"),
+    ("sleepScore", "Sleep Score", ""),
+    ("avgOvernightHrv", "Overnight HRV", "ms"),
+    ("restStressPercentage", "Rest Stress", "%"),
+    ("bodyBatteryAtWakeTime", "Body Battery at Wake", ""),
+    ("bodyBatteryLowestValue", "Body Battery Daily Low", ""),
+    ("VO2_max_value", "VO2 Max", "mL/kg/min"),
+    ("totalSteps", "Steps", ""),
+    ("averageRespirationValue", "Overnight Respiration", "brpm"),
+    ("averageSpO2Value", "Overnight SpO2", "%"),
+]
+
+# The methodology appendix is a condensed pointer, not a full copy of
+# docs/ANALYTICS.md, so a reader on paper still gets the key caveats about
+# consumer-wearable data; docs/ANALYTICS.md holds the full detail.
+DATA_SUMMARY_METHODOLOGY = """## Methodology & Data Quality Notes
+
+- **Wrist-derived HRV, SpO2, stress, and sleep staging are consumer-grade
+  estimates** (Garmin optical/PPG sensing), not medical-grade measurements.
+  Useful for trends; not comparable to ECG-derived clinical values.
+- **Trend classification** uses each metric's own Smallest Worthwhile
+  Change (0.5x that metric's prior-period standard deviation, Hopkins 2000)
+  as the "stable" band, not a fixed percentage - a naturally noisy metric
+  gets a proportionally wider stable band than a tight one.
+- **Outlier detection** uses a modified z-score (median + MAD, Iglewicz &
+  Hoaglin 1993); a flagged point is unusual relative to this person's own
+  recent data, not a population norm.
+- This is a summary of consumer-wearable data, not a medical record or
+  clinical assessment. Full methodology and citations are in the project's
+  docs/ANALYTICS.md.
+"""
+
+
+def _daily_table_markdown(days: int) -> str:
+    """One row per calendar day, one column per DATA_SUMMARY_METRICS entry
+    - the "raw daily tables" part of the export, distinct from the
+    aggregated trend/outlier summary below it. Built from independent
+    per-metric InfluxDB queries (same as build_health_metric_response),
+    then pivoted date-major so a reader can scan a single day's row
+    across all metrics rather than one metric's column across all days."""
+    by_date: dict[str, dict[str, float]] = {}
+    for metric, _, _ in DATA_SUMMARY_METRICS:
+        measurement = MEASUREMENT_BY_METRIC[metric]
+        for point in query_influxdb(metric, measurement, days):
+            by_date.setdefault(point.date, {})[metric] = point.value
+
+    if not by_date:
+        return "*No data available in this window.*\n"
+
+    header = "| Date | " + " | ".join(label for _, label, _ in DATA_SUMMARY_METRICS) + " |\n"
+    header += "|---|" + "---|" * len(DATA_SUMMARY_METRICS) + "\n"
+    rows = []
+    for date in sorted(by_date.keys()):
+        row_values = []
+        for metric, _, unit in DATA_SUMMARY_METRICS:
+            v = by_date[date].get(metric)
+            row_values.append(f"{v:g}{unit}" if v is not None else "-")
+        rows.append(f"| {date} | " + " | ".join(row_values) + " |")
+
+    return header + "\n".join(rows) + "\n"
+
+
+def _analytics_summary_markdown(days: int) -> str:
+    """The 'analytics summary' part of the export - trend classification
+    and any outliers per metric over the same window as the raw table
+    above, reusing the exact same in-process function calls /health-summary
+    already uses for build_health_metric_response, plus direct calls to the
+    get_health_trend/get_health_outliers route handlers (plain functions,
+    no FastAPI request-scoped dependencies, so calling them directly here
+    is safe - same pattern /health-summary already established for
+    build_health_metric_response)."""
+    lines = []
+    for metric, label, unit in DATA_SUMMARY_METRICS:
+        try:
+            trend = get_health_trend(metric=metric, period_days=min(days, 90))
+        except HTTPException:
+            # Plain text, no markdown emphasis markers - metric field names
+            # like VO2_max_value contain underscores
+            # that collide with markdown's _italic_ syntax when wrapped in
+            # them (e.g. "_...VO2_max_value..._" renders as "VO2maxvalue"
+            # with the underscores silently eaten as emphasis markers,
+            # confirmed by inspecting the actual rendered PDF output).
+            lines.append(f"- **{label}:** not enough prior-period data yet to compute a trend.")
+            continue
+
+        unit_str = f" {unit}" if unit else ""
+        line = (
+            f"- **{label}:** {trend.current_mean:g}{unit_str} — {trend.direction} "
+            f"({trend.percent_change:+.1f}% vs prior period)"
+        )
+        try:
+            outliers = get_health_outliers(metric=metric, days=days)
+            if outliers.outliers:
+                dates = ", ".join(o.date for o in outliers.outliers)
+                line += f" — {len(outliers.outliers)} outlier day(s): {dates}"
+        except HTTPException:
+            pass
+        lines.append(line)
+
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_data_summary_days(days: int, start: Optional[str]) -> int:
+    """Shared by /health-data-summary and /health-data-summary-pdf so the
+    `start` YYYY-MM-DD override logic (and its error message) exists in
+    exactly one place."""
+    if not start:
+        return days
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"start must be YYYY-MM-DD, got '{start}'")
+    return max((datetime.now(ZoneInfo(LOCAL_TZ)).date() - start_date).days, 1)
+
+
+def _build_data_summary_markdown(days: int) -> str:
+    """Shared by /health-data-summary (returns this directly) and
+    /health-data-summary-pdf (converts this to PDF via Gotenberg) - one
+    code path building the document, not two."""
+    end_date = datetime.now(timezone.utc).astimezone(ZoneInfo(LOCAL_TZ)).strftime("%Y-%m-%d")
+    start_date_label = (datetime.now(timezone.utc) - timedelta(days=days)).astimezone(ZoneInfo(LOCAL_TZ)).strftime("%Y-%m-%d")
+
+    md = f"# Health Data Summary\n\n_Consumer wearable data from Garmin, summarised against the wearer's own history. Not a medical record._\n\n**Period:** {start_date_label} to {end_date} ({days} days)\n\n"
+    md += "## Raw Daily Values\n\n"
+    md += _daily_table_markdown(days)
+    md += "\n## Analytics Summary\n\n"
+    md += _analytics_summary_markdown(days)
+    md += "\n" + DATA_SUMMARY_METHODOLOGY
+    return md
+
+
+DATA_SUMMARY_DAYS_DESCRIPTION = "How many days back from today to include"
+DATA_SUMMARY_START_DESCRIPTION = (
+    "Optional YYYY-MM-DD. If given, overrides `days` by computing days-back-from-today "
+    "from this date - the window always ends today, it cannot end in the past, since "
+    "every analytics function in this codebase is 'days back from now', not an "
+    "arbitrary historical range."
+)
+
+
+@app.get("/health-data-summary", response_class=PlainTextResponse)
+def get_health_data_summary(
+    days: int = Query(90, gt=0, le=730, description=DATA_SUMMARY_DAYS_DESCRIPTION),
+    start: Optional[str] = Query(None, description=DATA_SUMMARY_START_DESCRIPTION),
+):
+    """Generates a single markdown data summary (for your own records, a
+    coach, or to bring to an appointment):
+    a raw daily table (one row per day, one column per tracked metric),
+    an analytics summary (trend direction + outliers per metric, reusing
+    the exact same computation every other endpoint uses), and a condensed
+    methodology/data-quality appendix. Returns plain markdown text (not
+    JSON) so it can be piped straight to a file or to /health-data-summary-pdf.
+    days is capped at 730 (2 years) matching every other endpoint's window limit."""
+    days = _resolve_data_summary_days(days, start)
+    return _build_data_summary_markdown(days)
+
+
+# Optional: a Gotenberg (https://gotenberg.dev) instance for PDF rendering.
+# Leave unset to disable /health-data-summary-pdf (the markdown endpoint
+# works without it).
+GOTENBERG_URL = os.environ.get("GOTENBERG_URL", "")
+
+# Minimal print-friendly wrapper - Gotenberg's Chromium markdown route
+# requires a full HTML document containing this exact Go-template
+# placeholder, not raw markdown alone. Table borders/padding matter because
+# the daily table is a real multi-column pipe-table that needs to stay
+# readable on a printed page.
+DATA_SUMMARY_PDF_TEMPLATE = """<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /* Landscape, not portrait - the raw daily table has ~20 columns (one
+     per tracked metric), which doesn't fit a portrait page width at any
+     readable font size. Confirmed by inspecting the actual rendered PDF:
+     portrait clipped the rightmost 2-3 columns off the page entirely. */
+  @page { margin: 1cm; size: A4 landscape; }
+  body { font-family: sans-serif; font-size: 9pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 6.5pt; table-layout: fixed; }
+  th, td { border: 1px solid #ccc; padding: 2px 3px; text-align: left; overflow-wrap: break-word; }
+  th:first-child, td:first-child { white-space: nowrap; }
+  h1 { font-size: 15pt; } h2 { font-size: 12pt; }
+</style></head>
+<body>{{ toHTML "export.md" }}</body></html>
+"""
+
+
+@app.get("/health-data-summary-pdf")
+def get_health_data_summary_pdf(
+    days: int = Query(90, gt=0, le=730, description=DATA_SUMMARY_DAYS_DESCRIPTION),
+    start: Optional[str] = Query(None, description=DATA_SUMMARY_START_DESCRIPTION),
+):
+    """Same document as /health-data-summary, converted to a PDF via a
+    Gotenberg service (set GOTENBERG_URL). Wraps the markdown in a minimal
+    print-friendly HTML template and posts both files to Gotenberg's
+    Chromium markdown route in one call. 503s if GOTENBERG_URL isn't set."""
+    if not GOTENBERG_URL:
+        raise HTTPException(status_code=503, detail="PDF export is disabled - set GOTENBERG_URL to enable it.")
+    days = _resolve_data_summary_days(days, start)
+    md = _build_data_summary_markdown(days)
+
+    try:
+        resp = requests.post(
+            f"{GOTENBERG_URL}/forms/chromium/convert/markdown",
+            files=[
+                ("files", ("index.html", DATA_SUMMARY_PDF_TEMPLATE, "text/html")),
+                ("files", ("export.md", md, "text/markdown")),
+            ],
+            timeout=30,
+        )
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Gotenberg PDF conversion failed: {e}")
+
+    end_date = datetime.now(timezone.utc).astimezone(ZoneInfo(LOCAL_TZ)).strftime("%Y-%m-%d")
+    filename = f"health-data-summary-{end_date}.pdf"
+    return Response(
+        content=resp.content,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class ActiveRecentlyResponse(BaseModel):
+    was_active_recently: bool
+    lookback_minutes: int
+    overlapping_activity_id: Optional[str] = None
+    activity_start: Optional[str] = None
+    activity_end: Optional[str] = None
+
+
+@app.get("/health-was-active-recently", response_model=ActiveRecentlyResponse)
+def get_health_was_active_recently(
+    minutes_back: int = Query(
+        50,
+        gt=0,
+        le=240,
+        description=(
+            "How many minutes back to check for an overlapping recorded activity. Default 50 "
+            "covers both 'currently mid-workout' and 'finished shortly before now'."
+        ),
+    ),
+):
+    """Checks whether any recorded activity (from ActivityGPS, populated by
+    garmin-fetch-data's FIT-file parsing) overlaps the last `minutes_back`
+    minutes - real ground truth from the watch's own activity recording,
+    not an inferred proxy (like a phone's coarse activity-recognition
+    sensor or an arbitrary heart-rate threshold). Useful for home-automation
+    rules (for example, a high-stress reminder) that should stay quiet
+    during or just after exercise: Garmin's live 'stress' score is HRV-derived
+    and legitimately spikes during real physical exertion the same way it
+    would for mental stress - Garmin's own daily summary already splits
+    'activity stress' from 'rest stress' for exactly this reason, but the
+    live stress sensor doesn't make that distinction."""
+    # Step 1: does any ActivityID have a point inside the lookback window
+    # at all? count() is enough for this existence check - no need for
+    # real timestamps yet.
+    existence_query = (
+        f"SELECT count(HeartRate) FROM ActivityGPS "
+        f"WHERE time > now()-{minutes_back}m GROUP BY \"ActivityID\""
+    )
+    try:
+        resp = requests.get(f"{INFLUXDB_URL}/query", params={**INFLUX_PARAMS, "q": existence_query}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    series = data.get("results", [{}])[0].get("series")
+    if not series:
+        return ActiveRecentlyResponse(was_active_recently=False, lookback_minutes=minutes_back)
+
+    activity_id = series[0]["tags"]["ActivityID"]
+
+    # Step 2: get the REAL first/last point timestamps for that activity's
+    # ENTIRE recording (not just the portion inside the lookback window) -
+    # bare first()/last() without a GROUP BY time() bucket return the
+    # query's own execution time in the `time` column, not a real data
+    # timestamp (first(HeartRate)/last(HeartRate) without ORDER BY/LIMIT
+    # returns the same meaningless timestamp for both). ORDER BY
+    # time ASC/DESC LIMIT 1 is the correct way to get one real boundary
+    # point's actual timestamp.
+    try:
+        start_resp = requests.get(
+            f"{INFLUXDB_URL}/query",
+            params={
+                **INFLUX_PARAMS,
+                "q": f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{activity_id}' ORDER BY time ASC LIMIT 1",
+            },
+            timeout=15,
+        )
+        start_resp.raise_for_status()
+        end_resp = requests.get(
+            f"{INFLUXDB_URL}/query",
+            params={
+                **INFLUX_PARAMS,
+                "q": f"SELECT HeartRate FROM ActivityGPS WHERE \"ActivityID\"='{activity_id}' ORDER BY time DESC LIMIT 1",
+            },
+            timeout=15,
+        )
+        end_resp.raise_for_status()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"InfluxDB query failed: {e}")
+
+    start_series = start_resp.json()["results"][0].get("series")
+    end_series = end_resp.json()["results"][0].get("series")
+    activity_start = start_series[0]["values"][0][0] if start_series else None
+    activity_end = end_series[0]["values"][0][0] if end_series else None
+
+    return ActiveRecentlyResponse(
+        was_active_recently=True,
+        lookback_minutes=minutes_back,
+        overlapping_activity_id=activity_id,
+        activity_start=activity_start,
+        activity_end=activity_end,
+    )
+
+
+@app.get("/health-metrics/available")
+def list_available_metrics():
+    """List all queryable metric names and which measurement/source they come from."""
+    return {
+        "metrics": [
+            {"name": name, "measurement": measurement}
+            for name, measurement in MEASUREMENT_BY_METRIC.items()
+        ]
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

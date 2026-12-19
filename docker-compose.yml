@@ -1,0 +1,31 @@
+# Joins garmin-grafana's existing Docker network so it can reach InfluxDB by
+# its service name. Copy .env.example to .env first.
+services:
+  health-api:
+    build: ./api
+    container_name: garmin-grafana-health-api
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8011:8011"  # LAN/localhost only - the API has no login of its own
+
+  # Optional: MCP server over HTTP for clients that can't launch a local
+  # process. Most people run the MCP server over stdio instead (see README).
+  health-mcp:
+    build: ./mcp
+    container_name: garmin-grafana-health-mcp
+    restart: unless-stopped
+    profiles: ["mcp-http"]
+    depends_on: [health-api]
+    environment:
+      HEALTH_API_URL: http://health-api:8011
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8012"
+    ports:
+      - "127.0.0.1:8012:8012"
+
+networks:
+  default:
+    external: true
+    name: ${GARMIN_GRAFANA_NETWORK:-garmin-grafana_default}

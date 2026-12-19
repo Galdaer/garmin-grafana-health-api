@@ -1,0 +1,450 @@
+"""Unit tests for the API's statistics logic.
+
+Golden values were hand-verified against real InfluxDB data. These tests
+lock in behavior after several real bugs were found and fixed (log-space
+SWC leaking into the raw-units field, tie-breaking inconsistency, MAD
+zero-division, lag sign conventions)."""
+
+import math
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from conftest import load_api_module
+
+api = load_api_module()
+
+
+def _points(pairs):
+    return [api.DailyPoint(date=d, value=v) for d, v in pairs]
+
+
+def _recent_dates(count, end_days_ago=0):
+    """`count` consecutive YYYY-MM-DD strings ending `end_days_ago` days
+    before today in the API's local time zone, oldest first. Using UTC here
+    would put "today" a day off from the API in the evening for anyone west
+    of UTC, so tests that drop today's partial totals would fail then."""
+    today = datetime.now(ZoneInfo(api.LOCAL_TZ)).date()
+    return [
+        (today - timedelta(days=end_days_ago + count - 1 - i)).strftime("%Y-%m-%d")
+        for i in range(count)
+    ]
+
+
+# A real 14-day restStressPercentage window where 74.91 was the sole outlier at z=3.553 (just over the 3.5 cutoff - a
+# genuine boundary case).
+STRESS_14D = [74.91, 45.42, 26.64, 25.1, 33.94, 44.16, 12.84,
+              33.45, 19.42, 26.98, 35.48, 34.03, 32.69, 53.65]
+
+
+class TestModifiedZScores:
+    def test_real_outlier_case(self):
+        median, mad, z_scores = api.compute_modified_z_scores(STRESS_14D)
+        assert median == pytest.approx(33.695)
+        assert mad == pytest.approx(7.825)
+        flagged = [z for z in z_scores if abs(z) > api.MODIFIED_Z_SCORE_THRESHOLD]
+        assert len(flagged) == 1
+        assert flagged[0] == pytest.approx(3.5525, abs=1e-3)
+
+    def test_constant_series_no_zero_division(self):
+        median, mad, z_scores = api.compute_modified_z_scores([8.8] * 15)
+        assert median == 8.8
+        assert mad == 0.0
+        assert z_scores == [0.0] * 15
+
+
+class TestCorrelationStrength:
+    @pytest.mark.parametrize(
+        "r,expected",
+        [
+            (0.05, "none"), (-0.09, "none"),
+            (0.1, "weak"), (0.29, "weak"),
+            (0.3, "moderate"), (-0.49, "moderate"),
+            (0.5, "strong"), (0.69, "strong"),
+            (0.7, "very strong"), (-1.0, "very strong"),
+        ],
+    )
+    def test_bands(self, r, expected):
+        assert api.classify_correlation_strength(r) == expected
+
+
+class TestCorrelationAtLag:
+    def test_perfect_lagged_correlation(self):
+        # b's value on day D+2 equals a's value on day D - lag 2 is perfect.
+        dates = [f"2026-06-{d:02d}" for d in range(1, 11)]
+        values_a = {d: float(i) for i, d in enumerate(dates)}
+        values_b = {
+            (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d"): float(i)
+            for i, d in enumerate(dates)
+        }
+        r, n = api.correlation_at_lag(values_a, values_b, 2)
+        assert n == 10
+        assert r == pytest.approx(1.0)
+
+    def test_too_few_pairs_returns_none(self):
+        values_a = {"2026-06-01": 1.0, "2026-06-02": 2.0}
+        values_b = {"2026-06-01": 1.0, "2026-06-02": 2.0}
+        r, n = api.correlation_at_lag(values_a, values_b, 0)
+        assert r is None
+        assert n == 2
+
+    def test_constant_series_returns_none(self):
+        dates = [f"2026-06-{d:02d}" for d in range(1, 6)]
+        values_a = {d: 8.8 for d in dates}
+        values_b = {d: float(i) for i, d in enumerate(dates)}
+        r, n = api.correlation_at_lag(values_a, values_b, 0)
+        assert r is None
+        assert n == 5
+
+
+class TestDetectGap:
+    def test_interior_gap_detected(self):
+        dates = _recent_dates(14)
+        kept = dates[:4] + dates[9:]  # 5 consecutive missing days
+        points = _points([(d, 50.0) for d in kept])
+        assert api.detect_gap("DailyStats", points, 14) == 5
+
+    def test_complete_window_no_gap(self):
+        points = _points([(d, 50.0) for d in _recent_dates(14)])
+        assert api.detect_gap("DailyStats", points, 14) is None
+
+    def test_below_threshold_gap_ignored(self):
+        dates = _recent_dates(14)
+        kept = dates[:6] + dates[8:]  # only 2 consecutive missing days
+        points = _points([(d, 50.0) for d in kept])
+        assert api.detect_gap("DailyStats", points, 14) is None
+
+    def test_non_daily_cadence_never_gaps(self):
+        # VO2 max updates roughly weekly - "gap" is only defined for
+        # measurements with a daily cadence, regardless of how thin the data.
+        points = _points([(_recent_dates(1)[0], 45.0)])
+        assert api.detect_gap("VO2_Max", points, 90) is None
+
+    def test_leading_gap_reported(self):
+        # Data starts 13 days after the window opens (pipeline younger than
+        # the requested window) - detect_gap reports THAT a gap exists; the
+        # notification-suppression judgment lives downstream, not here.
+        points = _points([(d, 50.0) for d in _recent_dates(17)])
+        assert api.detect_gap("DailyStats", points, 30) == 13
+
+
+class TestAssessDataQuality:
+    def test_absolute_sparsity_floor(self):
+        # 1 point over 7 days at weekly cadence is a 100% coverage ratio -
+        # the absolute <3 floor must still flag it (real VO2_max_value bug).
+        points = _points([(_recent_dates(1)[0], 42.7)])
+        _, is_sparse, _, _ = api.assess_data_quality("VO2_Max", points, 7)
+        assert is_sparse
+
+    def test_stale_detection(self):
+        points = _points([(d, 50.0) for d in _recent_dates(7, end_days_ago=5)])
+        is_stale, _, _, note = api.assess_data_quality("DailyStats", points, 14)
+        assert is_stale
+        assert "days old" in note
+
+
+class TestHealthTrendSWC:
+    """Direct calls to the endpoint function with query_influxdb
+    monkeypatched - FastAPI Query defaults are bypassed by explicit args."""
+
+    def _patch(self, monkeypatch, current_values, previous_values):
+        current = _points([(d, v) for d, v in zip(_recent_dates(len(current_values)), current_values)])
+        previous = _points(
+            [(d, v) for d, v in zip(_recent_dates(len(previous_values), end_days_ago=7), previous_values)]
+        )
+
+        def fake_query(metric, measurement, days, offset_days=0):
+            return previous if offset_days > 0 else current
+
+        monkeypatch.setattr(api, "query_influxdb", fake_query)
+
+    def test_hrv_log_transform_reports_raw_units_swc(self, monkeypatch):
+        # THE bug this session: the HRV branch reported log-space SD (~0.09)
+        # instead of raw units (~4.39). Golden values hand-verified live.
+        previous = [61, 58, 50, 63, 56, 57, 37]
+        self._patch(monkeypatch, [58.14] * 7, previous)
+        t = api.get_health_trend(metric="avgOvernightHrv", period_days=7)
+        assert t.smallest_worthwhile_change == pytest.approx(4.3861, abs=1e-4)
+        assert t.coefficient_of_variation == pytest.approx(16.08, abs=0.01)
+        # +6.54% is inside HRV's log-derived ~9.48% band - stable.
+        assert t.percent_change == pytest.approx(6.54, abs=0.01)
+        assert t.direction == "stable"
+
+    def test_noisy_metric_gets_wide_stable_band(self, monkeypatch):
+        # Real restStressPercentage baseline: SWC=7.1858, its threshold
+        # ~20.3% of the mean - a -8.9% change must classify stable, where
+        # the old flat-3% rule would have said "decreasing".
+        previous = [33.45, 19.42, 26.98, 35.48, 34.03, 32.69, 65.4]
+        self._patch(monkeypatch, [32.21] * 7, previous)
+        t = api.get_health_trend(metric="restStressPercentage", period_days=7)
+        assert t.smallest_worthwhile_change == pytest.approx(7.1858, abs=1e-4)
+        assert t.direction == "stable"
+        assert abs(t.percent_change) > 3.0  # would have flipped the old flat band
+
+    def test_thin_baseline_falls_back_to_flat_band(self, monkeypatch):
+        self._patch(monkeypatch, [43.0] * 3, [42.7])
+        t = api.get_health_trend(metric="VO2_max_value", period_days=15)
+        assert t.smallest_worthwhile_change is None
+        assert t.coefficient_of_variation is None
+        assert t.direction == "stable"  # 0.7% < flat 3% fallback
+
+    def test_no_baseline_data_raises_404(self, monkeypatch):
+        self._patch(monkeypatch, [43.0] * 3, [])
+        with pytest.raises(Exception) as exc_info:
+            api.get_health_trend(metric="VO2_max_value", period_days=15)
+        assert getattr(exc_info.value, "status_code", None) == 404
+
+
+class TestHealthOutliersEndpoint:
+    def _patch(self, monkeypatch, values):
+        points = _points([(d, v) for d, v in zip(_recent_dates(len(values)), values)])
+
+        def fake_query(metric, measurement, days, offset_days=0):
+            return points
+
+        monkeypatch.setattr(api, "query_influxdb", fake_query)
+
+    def test_real_window_flags_exactly_one(self, monkeypatch):
+        self._patch(monkeypatch, STRESS_14D)
+        r = api.get_health_outliers(metric="restStressPercentage", days=14)
+        assert r.point_count == 14
+        assert len(r.outliers) == 1
+        assert r.outliers[0].value == 74.91
+        assert r.outliers[0].modified_z_score == pytest.approx(3.553, abs=1e-3)
+
+    def test_constant_series_graceful(self, monkeypatch):
+        self._patch(monkeypatch, [8.8] * 25)
+        r = api.get_health_outliers(metric="VO2_max_value", days=365)
+        assert r.mad == 0.0
+        assert r.outliers == []
+        assert "no variance" in r.data_quality_note
+
+    def test_too_few_points_422(self, monkeypatch):
+        self._patch(monkeypatch, [42.7, 43.3])
+        with pytest.raises(Exception) as exc_info:
+            api.get_health_outliers(metric="VO2_max_value", days=7)
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+
+class TestHealthCorrelationEndpoint:
+    def _patch_pair(self, monkeypatch, values_a, values_b):
+        def fake_query(metric, measurement, days, offset_days=0):
+            source = values_a if metric == "sleepScore" else values_b
+            return _points(sorted(source.items()))
+
+        monkeypatch.setattr(api, "query_influxdb", fake_query)
+
+    def test_identical_metrics_422(self):
+        with pytest.raises(Exception) as exc_info:
+            api.get_health_correlation(metric_a="sleepScore", metric_b="sleepScore", days=30, max_lag_days=0)
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_lag_search_finds_stronger_lag(self, monkeypatch):
+        # b perfectly tracks a two days later; same-day is noise.
+        dates = [f"2026-06-{d:02d}" for d in range(1, 15)]
+        base = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0, 5.0, 8.0, 9.0, 7.0]
+        values_a = dict(zip(dates, base))
+        values_b = {
+            (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d"): v
+            for d, v in values_a.items()
+        }
+        self._patch_pair(monkeypatch, values_a, values_b)
+        r = api.get_health_correlation(
+            metric_a="sleepScore", metric_b="restingHeartRate", days=30, max_lag_days=3
+        )
+        assert r.best_lag_days == 2
+        assert r.best_lag_correlation_coefficient == pytest.approx(1.0)
+
+    def test_no_lag_param_leaves_lag_fields_none(self, monkeypatch):
+        dates = [f"2026-06-{d:02d}" for d in range(1, 11)]
+        values_a = {d: float(i) for i, d in enumerate(dates)}
+        values_b = {d: float(i * 2 + 1) for i, d in enumerate(dates)}
+        self._patch_pair(monkeypatch, values_a, values_b)
+        r = api.get_health_correlation(
+            metric_a="sleepScore", metric_b="restingHeartRate", days=30, max_lag_days=0
+        )
+        assert r.best_lag_days is None
+        assert r.best_lag_correlation_coefficient is None
+
+
+class TestAnnotations:
+    def test_escape_influx_string_field(self):
+        assert api.escape_influx_string_field('say "hi"') == 'say \\"hi\\"'
+        assert api.escape_influx_string_field("back\\slash") == "back\\\\slash"
+        assert api.escape_influx_string_field("plain") == "plain"
+
+    def test_empty_text_422(self):
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="   ", date=None))
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_bad_date_422(self):
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="note", date="July 1st"))
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_too_long_422(self):
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="x" * 501, date=None))
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_historical_date_anchored_at_noon(self, monkeypatch):
+        written = {}
+
+        def fake_post(url, params=None, data=None, timeout=None):
+            written["line"] = data
+
+            class _Resp:
+                def raise_for_status(self):
+                    pass
+
+            return _Resp()
+
+        monkeypatch.setattr(api.requests, "post", fake_post)
+        r = api.create_annotation(api.AnnotationRequest(text="started med", date="2026-07-01"))
+        assert r.success
+        assert r.timestamp.startswith("2026-07-01T12:00:00")
+        assert written["line"].startswith('HealthAnnotations text="started med" ')
+
+    def test_same_day_annotations_get_distinct_timestamps(self, monkeypatch):
+        # InfluxDB overwrites points with an identical timestamp, so two
+        # notes for the same date must not both land on exactly noon.
+        lines = []
+
+        def fake_post(url, params=None, data=None, timeout=None):
+            lines.append(data)
+
+            class _Resp:
+                def raise_for_status(self):
+                    pass
+
+            return _Resp()
+
+        ticks = iter([111, 222])
+        monkeypatch.setattr(api.time, "time_ns", lambda: next(ticks))
+        monkeypatch.setattr(api.requests, "post", fake_post)
+        api.create_annotation(api.AnnotationRequest(text="a", date="2026-07-01"))
+        api.create_annotation(api.AnnotationRequest(text="b", date="2026-07-01"))
+        ts = [int(line.rsplit(" ", 1)[1]) for line in lines]
+        assert ts[0] != ts[1]
+        noon_ns = int(datetime(2026, 7, 1, 12, tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+        assert all(noon_ns <= t < noon_ns + 1_000_000_000 for t in ts)
+
+    def test_influxdb_down_502(self, monkeypatch):
+        # Explicit failure injection - conftest's requests stub is only a
+        # fallback (setdefault), so if the real requests package is already
+        # imported (pytest plugins do this) an unpatched call would hit the
+        # real network instead of failing.
+        def fake_post(*_args, **_kwargs):
+            raise api.requests.RequestException("influxdb unreachable")
+
+        monkeypatch.setattr(api.requests, "post", fake_post)
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="note", date=None))
+        assert getattr(exc_info.value, "status_code", None) == 502
+
+
+class TestTieBreaking:
+    def test_max_prefers_most_recent_date_on_tie(self, monkeypatch):
+        # Two dates tie at 53; the most recent one must win.
+        dates = _recent_dates(9)
+        values = [53.0, 50.0, 49.0, 51.0, 53.0, 48.0, 50.0, 49.0, 47.0]
+        points = _points(list(zip(dates, values)))
+
+        def fake_query(metric, measurement, days, offset_days=0):
+            return points
+
+        monkeypatch.setattr(api, "query_influxdb", fake_query)
+        r = api.build_health_metric_response("restingHeartRate", 9)
+        assert r.max.value == 53.0
+        assert r.max.date == dates[4]  # most recent tied date, not dates[0]
+
+
+class TestBaselineDeviationGappedBaseline:
+    def test_baseline_ends_14_days_before_recent(self):
+        dates = _recent_dates(44)
+        points = _points([(d, float(i)) for i, d in enumerate(dates)])
+        baseline = api._gapped_baseline(points, dates[-2])
+        # 28 baseline days, then 14 gap days, then the 2 tested days
+        assert baseline == [float(i) for i in range(0, 28)]
+
+    def test_slow_rise_inside_gap_still_flags(self, monkeypatch):
+        dates = _recent_dates(44)
+        values = [50.0 + (i % 3) for i in range(28)] + [50.0 + i for i in range(14)] + [60.0, 61.0]
+        pts = _points(list(zip(dates, values)))
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        r = api.get_health_baseline_deviation()
+        # The 14-day ramp is excluded from the baseline, so the last 2 days
+        # stand out; an adjacent baseline would have absorbed the ramp.
+        assert r.flagged is True
+        assert r.baseline_days == 28
+
+
+class TestDrift:
+    def test_two_signals_worse(self, monkeypatch):
+        dates = _recent_dates(67)
+
+        def series(base, recent):
+            return _points([(d, (base + (i % 2)) if i < 60 else recent) for i, d in enumerate(dates)])
+
+        data = {
+            "restingHeartRate": series(50.0, 56.0),       # up = worse
+            "avgOvernightHrv": series(50.0, 50.5),        # stable (baseline mean is 50.5)
+            "sleepScore": series(80.0, 70.0),             # down = worse
+            "totalSteps": series(8000.0, 9000.0),         # up = better
+            "averageRespirationValue": series(12.0, 12.5),
+        }
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: data[m])
+        r = api.get_health_drift()
+        by = {s.metric: s.direction for s in r.signals}
+        assert by["restingHeartRate"] == "worse"
+        assert by["sleepScore"] == "worse"
+        assert by["totalSteps"] == "better"
+        assert by["avgOvernightHrv"] == "stable"
+        assert r.worsening_count == 2 and r.multi_signal_worsening is True
+
+    def test_insufficient_baseline(self, monkeypatch):
+        dates = _recent_dates(10)
+        pts = _points([(d, 50.0) for d in dates])
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        r = api.get_health_drift()
+        assert all(s.direction == "insufficient_data" for s in r.signals)
+        assert r.multi_signal_worsening is False
+
+
+class TestPartialTodaySteps:
+    def test_today_partial_steps_ignored_by_drift(self, monkeypatch):
+        dates = _recent_dates(68)  # last entry is today
+        steps = [8000.0 + (i % 2) * 400 for i in range(67)] + [600.0]  # today: 8 a.m. partial
+        flat = _points([(d, 50.0 + (i % 2)) for i, d in enumerate(dates)])
+        data = {m: flat for m in api.DRIFT_SIGNALS}
+        data["totalSteps"] = _points(list(zip(dates, steps)))
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: data[m])
+        r = api.get_health_drift()
+        s = next(x for x in r.signals if x.metric == "totalSteps")
+        assert s.direction == "stable"  # would be "worse" if today's 600 were counted
+        assert s.recent_points == 7
+
+    def test_today_partial_steps_ignored_by_deviation_corroboration(self, monkeypatch):
+        dates = _recent_dates(44)
+        steps = [8000.0 + (i % 2) * 400 for i in range(43)] + [600.0]
+        pts = _points(list(zip(dates, steps)))
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: pts)
+        assert api._corroborating("totalSteps", dates[-2:], 44, -1) is False
+
+
+class TestReadiness:
+    def test_wrist_hrv_at_half_weight(self, monkeypatch):
+        dates = _recent_dates(31)
+        series = {
+            "restingHeartRate": _points([(d, 50.0 + (i % 3)) for i, d in enumerate(dates)]),
+            "avgOvernightHrv": _points([(d, 50.0 + (i % 5)) for i, d in enumerate(dates)]),
+            "sleepScore": _points([(d, 70.0 + (i % 4)) for i, d in enumerate(dates)]),
+        }
+        monkeypatch.setattr(api, "query_influxdb", lambda m, meas, days, offset_days=0: series[m])
+        r = api.get_health_readiness()
+        assert r.hrv_weight == 0.5
+        expected = (r.resting_hr_z_score + r.sleep_score_z_score + 0.5 * r.hrv_z_score) / 2.5
+        assert r.readiness_z_score == pytest.approx(expected, abs=0.002)
+

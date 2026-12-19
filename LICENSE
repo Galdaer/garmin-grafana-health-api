@@ -1,0 +1,18 @@
+Dual License Notice
+===================
+
+garmin-grafana-health-api is available under a dual licensing model:
+
+1. GNU Affero General Public License v3.0 (open source)
+   - Free for personal, educational and open-source use.
+   - If you modify it and offer it to others over a network, you must
+     publish your changes under the same license.
+   - Full terms: see the LICENSE-AGPL file.
+
+2. Commercial license
+   - For use in proprietary or closed-source products, or as a hosted
+     service, without the AGPL's obligations.
+   - To ask about a commercial license, open an issue on this repository
+     titled "Commercial license".
+
+Copyright (c) 2025-2026 Galdaer
