@@ -134,7 +134,7 @@ MetricName = Literal[tuple(MEASUREMENT_BY_METRIC.keys())]  # type: ignore[valid-
 
 app = FastAPI(
     title="Stat Check",
-    version="0.1.0",
+    version="0.2.0",
     description=(
         "Personal-baseline wellness analytics over the database written by garmin-grafana. "
         "Not a medical device; does not diagnose, treat or predict any condition."

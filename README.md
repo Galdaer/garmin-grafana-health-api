@@ -32,11 +32,14 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 1. Clone this repository next to your garmin-grafana folder.
 2. Copy `.env.example` to `.env` and fill in the database settings from your garmin-grafana `compose.yml` (the `INFLUXDB_*` ones, or `DATABASE_BACKEND=postgres` and the `POSTGRES_*` ones), your time zone, and the name of garmin-grafana's Docker network (usually `<folder-name>_default`; check with `docker network ls`).
-3. Start the API:
+3. Start the API. This pulls the published image (amd64 or arm64); pin a release with `STAT_CHECK_VERSION=0.2.0` in `.env`.
 
    ```bash
-   docker compose up -d --build health-api
+   docker compose pull health-api
+   docker compose up -d health-api
    ```
+
+   To build from source instead: `docker compose up -d --build health-api`.
 
 4. Check it:
 
@@ -54,7 +57,8 @@ garmin-grafana stores each activity's smoothed heart rate, not the beat-to-beat 
 2. Start it:
 
    ```bash
-   docker compose --profile chest-strap up -d --build rr-extractor
+   docker compose --profile chest-strap pull rr-extractor
+   docker compose --profile chest-strap up -d rr-extractor
    ```
 
 It mounts the tokens read-only and never refreshes them, so it can't interfere with garmin-grafana's login: when the token is about to expire it waits for garmin-grafana to refresh it. Each activity is downloaded once; wrist-only recordings are noted in `HRV_RR_Checked` and skipped after that. For a morning HRV reading, record a 3-5 minute seated activity with the strap soon after waking, about three mornings a week.
@@ -73,6 +77,7 @@ It mounts the tokens read-only and never refreshes them, so it can't interfere w
 | `POSTGRES_SSLMODE` | `prefer` | libpq `sslmode` |
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
+| `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.2.0` |
 | `GARMIN_TOKENS_PATH` | `../garmin-grafana/garminconnect-tokens` | R-R extractor: garmin-grafana's token folder (mounted read-only) |
 | `RR_EXTRACT_INTERVAL_MINUTES` | `30` | R-R extractor: how often to look for new activities; `0` = only on `POST /extract-rr/{id}` |
 | `RR_EXTRACT_LOOKBACK_DAYS` / `RR_EXTRACT_RETRY_HOURS` | `7` / `6` | R-R extractor: how far back to look, and when to retry a failed download |
@@ -105,18 +110,14 @@ A tag filter keeps only points with those tag values, and a ratio divides the tw
 
 ### Claude Code or Claude Desktop (stdio)
 
-Build the MCP image once:
-
-```bash
-docker build -t stat-check-mcp ./mcp
-```
+Uses the published image `ghcr.io/galdaer/stat-check-mcp` (or build your own with `docker build -t stat-check-mcp ./mcp` and use that name below).
 
 Claude Code:
 
 ```bash
 claude mcp add --transport stdio stat-check -- \
   docker run --rm -i --network garmin-grafana_default \
-  -e HEALTH_API_URL=http://stat-check-api:8011 stat-check-mcp
+  -e HEALTH_API_URL=http://stat-check-api:8011 ghcr.io/galdaer/stat-check-mcp
 ```
 
 Claude Desktop (`claude_desktop_config.json`):
@@ -128,7 +129,7 @@ Claude Desktop (`claude_desktop_config.json`):
       "command": "docker",
       "args": ["run", "--rm", "-i", "--network", "garmin-grafana_default",
                "-e", "HEALTH_API_URL=http://stat-check-api:8011",
-               "stat-check-mcp"]
+               "ghcr.io/galdaer/stat-check-mcp"]
     }
   }
 }

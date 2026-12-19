@@ -2,6 +2,7 @@
 # PostgreSQL by its service name. Copy .env.example to .env first.
 services:
   health-api:
+    image: ghcr.io/galdaer/stat-check-api:${STAT_CHECK_VERSION:-latest}
     build: ./api
     container_name: stat-check-api
     restart: unless-stopped
@@ -13,6 +14,7 @@ services:
   # Entropy, DFA alpha1). Same image, second process. It reads garmin-grafana's
   # Garmin Connect tokens through a read-only mount and never writes them.
   rr-extractor:
+    image: ghcr.io/galdaer/stat-check-api:${STAT_CHECK_VERSION:-latest}
     build: ./api
     container_name: stat-check-rr-extractor
     restart: unless-stopped
@@ -31,6 +33,7 @@ services:
   # Optional: MCP server over HTTP for clients that can't launch a local
   # process. Most people run the MCP server over stdio instead (see README).
   health-mcp:
+    image: ghcr.io/galdaer/stat-check-mcp:${STAT_CHECK_VERSION:-latest}
     build: ./mcp
     container_name: stat-check-mcp
     restart: unless-stopped
