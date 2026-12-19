@@ -1,4 +1,4 @@
-"""MCP server exposing garmin-grafana-health-api's read-only endpoints as tools.
+"""MCP server exposing Stat Check's read-only endpoints as tools.
 
 Pulls the OpenAPI spec live from the running API at startup (not baked in),
 so new endpoints there show up automatically on the next restart of this
@@ -29,7 +29,7 @@ spec = httpx2.get(f"{API_BASE_URL}/openapi.json", timeout=10.0).json()
 mcp = FastMCP.from_openapi(
     openapi_spec=spec,
     client=client,
-    name="garmin-grafana-health",
+    name="stat-check",
     route_maps=[
         RouteMap(methods=["GET"], mcp_type=MCPType.TOOL),
         RouteMap(methods=["POST", "PUT", "DELETE", "PATCH"], mcp_type=MCPType.EXCLUDE),

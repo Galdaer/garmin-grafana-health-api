@@ -1,8 +1,8 @@
-# garmin-grafana-health-api
+# Stat Check
 
-Personal-baseline wellness analytics for [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) users, as a typed HTTP API and an MCP server for AI assistants.
+**Run the numbers on yourself.** Self-hosted, personal-baseline health analytics as a typed HTTP API and an MCP server for AI assistants.
 
-garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and charts it. This project answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
+Stat Check reads health data you already collect at home. Today that means wearable data from [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) (InfluxDB or PostgreSQL), plus blood pressure you log yourself; other sources plug in as connectors. It answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
 
 ![Claude answering "Is my resting heart rate trending up, and do I sleep better after active days?" through the MCP server](docs/images/claude-terminal.gif)
 
@@ -108,15 +108,15 @@ A tag filter keeps only points with those tag values, and a ratio divides the tw
 Build the MCP image once:
 
 ```bash
-docker build -t garmin-grafana-health-mcp ./mcp
+docker build -t stat-check-mcp ./mcp
 ```
 
 Claude Code:
 
 ```bash
-claude mcp add --transport stdio garmin-health -- \
+claude mcp add --transport stdio stat-check -- \
   docker run --rm -i --network garmin-grafana_default \
-  -e HEALTH_API_URL=http://garmin-grafana-health-api:8011 garmin-grafana-health-mcp
+  -e HEALTH_API_URL=http://stat-check-api:8011 stat-check-mcp
 ```
 
 Claude Desktop (`claude_desktop_config.json`):
@@ -124,11 +124,11 @@ Claude Desktop (`claude_desktop_config.json`):
 ```json
 {
   "mcpServers": {
-    "garmin-health": {
+    "stat-check": {
       "command": "docker",
       "args": ["run", "--rm", "-i", "--network", "garmin-grafana_default",
-               "-e", "HEALTH_API_URL=http://garmin-grafana-health-api:8011",
-               "garmin-grafana-health-mcp"]
+               "-e", "HEALTH_API_URL=http://stat-check-api:8011",
+               "stat-check-mcp"]
     }
   }
 }

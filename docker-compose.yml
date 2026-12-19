@@ -3,7 +3,7 @@
 services:
   health-api:
     build: ./api
-    container_name: garmin-grafana-health-api
+    container_name: stat-check-api
     restart: unless-stopped
     env_file: .env
     ports:
@@ -14,7 +14,7 @@ services:
   # Garmin Connect tokens through a read-only mount and never writes them.
   rr-extractor:
     build: ./api
-    container_name: garmin-grafana-rr-extractor
+    container_name: stat-check-rr-extractor
     restart: unless-stopped
     profiles: ["chest-strap"]
     env_file: .env
@@ -32,7 +32,7 @@ services:
   # process. Most people run the MCP server over stdio instead (see README).
   health-mcp:
     build: ./mcp
-    container_name: garmin-grafana-health-mcp
+    container_name: stat-check-mcp
     restart: unless-stopped
     profiles: ["mcp-http"]
     depends_on: [health-api]

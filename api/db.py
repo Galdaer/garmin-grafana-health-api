@@ -1,5 +1,5 @@
 """
-Database access for garmin-grafana-health-api.
+Database access for Stat Check.
 
 garmin-grafana can store its data in InfluxDB 1.x (the default) or in
 PostgreSQL (DATABASE_BACKEND=postgres). Both hold the same measurements

@@ -1,5 +1,5 @@
 """
-garmin-grafana-health-api: typed, statistics-aware queries over the
+Stat Check: typed, statistics-aware queries over the
 database that garmin-grafana (garmin-fetch-data) writes: InfluxDB 1.x or
 PostgreSQL. All database access goes through db.py.
 
@@ -133,7 +133,7 @@ MetricName = Literal[tuple(MEASUREMENT_BY_METRIC.keys())]  # type: ignore[valid-
 # instead of a manual `if metric not in ...` check with a plain str type.
 
 app = FastAPI(
-    title="garmin-grafana Health API",
+    title="Stat Check",
     version="0.1.0",
     description=(
         "Personal-baseline wellness analytics over the database written by garmin-grafana. "
