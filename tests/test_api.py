@@ -465,3 +465,84 @@ class TestReadiness:
         expected = (r.resting_hr_z_score + r.sleep_score_z_score + 0.5 * r.hrv_z_score) / 2.5
         assert r.readiness_z_score == pytest.approx(expected, abs=0.002)
 
+
+
+class TestLifestyleEffects:
+    """db.daily_mean / distinct_tag_values and query_daily stubbed."""
+
+    def _patch(self, monkeypatch, journal, sleep):
+        # journal: {behavior: {date: (status, value)}}; sleep: {date: score}
+        def fake_distinct(measurements, tag, since=None, tags=None):
+            assert measurements == ["LifestyleJournal"] and tag == "behavior"
+            return list(journal)
+
+        def fake_daily_mean(measurement, field, days, offset_days, bucket_tz, tags=None):
+            assert measurement == "LifestyleJournal"
+            # Journal points sit at UTC midnight of the logged date, so they
+            # must be bucketed by UTC day, never the local zone.
+            assert bucket_tz == "UTC"
+            rows = journal[tags["behavior"]]
+            index = 0 if field == "status" else 1
+            return sorted((d, float(v[index])) for d, v in rows.items())
+
+        def fake_query(metric, measurement, days, offset_days=0):
+            return _points(sorted(sleep.items()))
+
+        monkeypatch.setattr(api.db, "distinct_tag_values", fake_distinct)
+        monkeypatch.setattr(api.db, "daily_mean", fake_daily_mean)
+        monkeypatch.setattr(api, "query_daily", fake_query)
+
+    def test_journal_is_bucketed_by_utc_day(self):
+        assert "LifestyleJournal" in api.UTC_MIDNIGHT_MEASUREMENTS
+
+    def test_lag_compares_the_next_night(self, monkeypatch):
+        dates = _recent_dates(24)
+        journal = {"Alcohol": {}}
+        sleep = {}
+        for i, d in enumerate(dates[:-1]):
+            drank = i % 2 == 0
+            journal["Alcohol"][d] = (1, 2) if drank else (0, 0)
+            # The night after a drink scores 60, other nights ~80.
+            sleep[dates[i + 1]] = 60.0 if drank else 80.0 + (i % 3)
+        self._patch(monkeypatch, journal, sleep)
+        r = api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric="sleepScore")
+        b = r.behaviors[0]
+        assert (b.yes_days, b.no_days, b.mean_amount_on_yes_days) == (12, 11, 2.0)
+        o = b.outcomes[0]
+        assert o.yes_mean == 60.0
+        assert o.direction == "lower_after_yes"
+        assert o.low_confidence is False
+
+    def test_unlogged_days_are_in_neither_group(self, monkeypatch):
+        dates = _recent_dates(30)
+        journal = {"Caffeine": {dates[0]: (1, 1), dates[2]: (0, 0)}}
+        sleep = {d: 70.0 for d in dates}
+        self._patch(monkeypatch, journal, sleep)
+        b = api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric="sleepScore").behaviors[0]
+        assert (b.yes_days, b.no_days) == (1, 1)
+        assert b.analyzable is False
+        assert b.outcomes[0].direction == "not_enough_days"
+        assert "Only 1 'yes' and 1 'no'" in b.note
+
+    def test_never_yes_is_explained(self, monkeypatch):
+        dates = _recent_dates(20)
+        self._patch(monkeypatch, {"Fasting": {d: (0, 0) for d in dates}}, {d: 70.0 for d in dates})
+        b = api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric="sleepScore").behaviors[0]
+        assert b.yes_days == 0 and b.analyzable is False
+        assert "Never logged 'yes'" in b.note
+
+    def test_small_groups_are_low_confidence(self, monkeypatch):
+        dates = _recent_dates(12)
+        journal = {"Caffeine": {d: ((1, 2) if i < 4 else (0, 0)) for i, d in enumerate(dates[:-1])}}
+        sleep = {d: 70.0 + i for i, d in enumerate(dates)}
+        self._patch(monkeypatch, journal, sleep)
+        b = api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric="sleepScore").behaviors[0]
+        assert b.analyzable is True
+        assert b.outcomes[0].low_confidence is True
+        assert "treat as a hint" in b.note
+
+    def test_no_journal_raises_404(self, monkeypatch):
+        self._patch(monkeypatch, {}, {})
+        with pytest.raises(Exception) as exc_info:
+            api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric=None)
+        assert getattr(exc_info.value, "status_code", None) == 404

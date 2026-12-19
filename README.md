@@ -12,7 +12,7 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 ## What you get
 
-- **22 read-only analysis endpoints**: trends, outliers, correlations (with day lags), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **23 read-only analysis endpoints**: trends, outliers, correlations (with day lags), lifestyle-journal effects (does alcohol or caffeine change your next night?), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
 - **Home blood-pressure logging** with AHA/ACC categories and a sit-then-stand orthostatic check. Logged readings become metrics like any other (`bp_systolic_sitting`, ...).
 - **Chest-strap HRV**, if you record with an ECG strap such as the Garmin HRM-200: morning lnRMSSD (which then feeds readiness), Sample Entropy and DFA alpha1 from beat-to-beat R-R intervals. An optional extractor fetches those, since garmin-grafana doesn't store them.
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.

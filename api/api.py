@@ -80,7 +80,7 @@ HEART_VITALS_FIELD_AND_POSTURE = {
 # in UTC. DailyStats and SleepSummary have real timestamps and DO need
 # local-day bucketing (GROUP BY time(1d) defaults to UTC and would
 # misattribute overnight data to the wrong calendar day).
-UTC_MIDNIGHT_MEASUREMENTS = {"VO2_Max", "FitnessAge"}
+UTC_MIDNIGHT_MEASUREMENTS = {"VO2_Max", "FitnessAge", "LifestyleJournal"}
 
 # Expected data cadence per measurement, used for staleness/sparsity checks.
 # Garmin measurements sync automatically and should have near-daily
@@ -1762,6 +1762,184 @@ def get_health_active_rest_comparison(
         smallest_worthwhile_change=swc,
     )
 
+
+
+# Lifestyle-journal effects: garmin-grafana stores the Garmin Connect
+# lifestyle journal (alcohol, caffeine, fasting, custom behaviours) in
+# LifestyleJournal, one point per behaviour per logged day, tagged with the
+# behaviour's name, at UTC midnight of the logged date (hence its place in
+# UTC_MIDNIGHT_MEASUREMENTS). status is 1 for "yes" and 0 otherwise; value
+# is the summed amount (drinks, cups) when the behaviour has one. A day with
+# no point was not logged at all, which is not the same as "no", so it is
+# left out of both groups.
+#
+# Same statistical shape as /health-active-rest-comparison (two groups of
+# days, outcome shifted by lag_days, SWC of the "no" group as the bar for a
+# real difference), but run once per behaviour and per outcome, and a
+# behaviour without enough days in either group is reported as such instead
+# of failing the whole request.
+LIFESTYLE_MIN_DAYS_PER_GROUP = ACTIVE_REST_MIN_DAYS_PER_GROUP
+# Below this many days in either group a result is returned but marked
+# low_confidence: four evenings is enough to compute a mean, not to trust it.
+LIFESTYLE_CONFIDENT_DAYS_PER_GROUP = 10
+LIFESTYLE_DEFAULT_OUTCOMES = ["sleepScore", "avgOvernightHrv", "restingHeartRate"]
+
+
+class LifestyleOutcome(BaseModel):
+    metric: str
+    yes_day_count: int
+    no_day_count: int
+    yes_mean: Optional[float] = None
+    no_mean: Optional[float] = None
+    percent_difference: Optional[float] = None
+    smallest_worthwhile_change: Optional[float] = None
+    direction: Literal["higher_after_yes", "lower_after_yes", "no_meaningful_difference", "not_enough_days"]
+    low_confidence: bool = False
+
+
+class LifestyleBehaviorEffect(BaseModel):
+    behavior: str
+    yes_days: int
+    no_days: int
+    mean_amount_on_yes_days: Optional[float] = None
+    analyzable: bool
+    note: Optional[str] = None
+    outcomes: list[LifestyleOutcome]
+
+
+class LifestyleEffectsResponse(BaseModel):
+    days: int
+    lag_days: int
+    min_days_per_group: int
+    behaviors: list[LifestyleBehaviorEffect]
+
+
+def _compare_groups(metric: str, yes_values: list[float], no_values: list[float]) -> LifestyleOutcome:
+    if len(yes_values) < LIFESTYLE_MIN_DAYS_PER_GROUP or len(no_values) < LIFESTYLE_MIN_DAYS_PER_GROUP:
+        return LifestyleOutcome(
+            metric=metric, yes_day_count=len(yes_values), no_day_count=len(no_values), direction="not_enough_days"
+        )
+    yes_mean = sum(yes_values) / len(yes_values)
+    no_mean = sum(no_values) / len(no_values)
+    percent_difference = round((yes_mean - no_mean) / abs(no_mean) * 100, 2) if no_mean != 0 else 0.0
+    swc = round(0.5 * statistics.stdev(no_values), 4)
+    band_pct = (swc / abs(no_mean) * 100) if no_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
+    if abs(percent_difference) < band_pct:
+        direction: Literal["higher_after_yes", "lower_after_yes", "no_meaningful_difference", "not_enough_days"] = (
+            "no_meaningful_difference"
+        )
+    elif percent_difference > 0:
+        direction = "higher_after_yes"
+    else:
+        direction = "lower_after_yes"
+    return LifestyleOutcome(
+        metric=metric,
+        yes_day_count=len(yes_values),
+        no_day_count=len(no_values),
+        yes_mean=round(yes_mean, 2),
+        no_mean=round(no_mean, 2),
+        percent_difference=percent_difference,
+        smallest_worthwhile_change=swc,
+        direction=direction,
+        low_confidence=min(len(yes_values), len(no_values)) < LIFESTYLE_CONFIDENT_DAYS_PER_GROUP,
+    )
+
+
+@app.get("/health-lifestyle-effects", response_model=LifestyleEffectsResponse)
+def get_health_lifestyle_effects(
+    days: int = Query(90, gt=0, le=730, description="How many days back to query"),
+    lag_days: int = Query(
+        1, ge=0, le=3, description="1 = the night/day AFTER the logged day (e.g. sleep after an evening drink), 0 = same day"
+    ),
+    outcome_metric: Optional[MetricName] = Query(
+        None, description="One outcome to compare; default: sleepScore, avgOvernightHrv and restingHeartRate"
+    ),
+):
+    """Window: last `days` (default 90). Baseline: the outcome's mean after
+    days logged "no". n: `yes_day_count` / `no_day_count` per outcome.
+
+    For each behaviour in the Garmin Connect lifestyle journal (alcohol,
+    morning caffeine, fasting, ...), compares an outcome after days logged
+    "yes" against days logged "no", e.g. "does alcohol lower my HRV the
+    next night?". Unlogged days count in neither group. A difference counts
+    as real only when it exceeds the Smallest Worthwhile Change of the "no"
+    days. Behaviours with fewer than LIFESTYLE_MIN_DAYS_PER_GROUP days in a
+    group are listed with analyzable=false and a note, not a number. This is
+    a correlation in your own data, not proof of cause."""
+    since = timedelta(days=days)
+    behaviors = sorted(db.distinct_tag_values(["LifestyleJournal"], "behavior", since=since))
+    if not behaviors:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No lifestyle journal entries in the last {days} days. Log behaviours in Garmin Connect "
+                "and keep 'lifestyle' in garmin-grafana's FETCH_SELECTION (it is there by default)."
+            ),
+        )
+
+    outcome_metrics = [outcome_metric] if outcome_metric else LIFESTYLE_DEFAULT_OUTCOMES
+    outcome_by_metric = {
+        m: {p.date: p.value for p in query_daily(m, MEASUREMENT_BY_METRIC[m], days + lag_days)} for m in outcome_metrics
+    }
+
+    def shift(day: str) -> str:
+        return (datetime.strptime(day, "%Y-%m-%d").date() + timedelta(days=lag_days)).isoformat()
+
+    results = []
+    for behavior in behaviors:
+        tags = {"behavior": behavior}
+        status_by_day = dict(db.daily_mean("LifestyleJournal", "status", days, 0, "UTC", tags))
+        if not status_by_day:
+            # InfluxDB's tag listing can ignore the time filter, so a
+            # behaviour last logged before the window still shows up here.
+            continue
+        yes = [d for d, v in status_by_day.items() if v >= 0.5]
+        no = [d for d, v in status_by_day.items() if v < 0.5]
+        amounts = dict(db.daily_mean("LifestyleJournal", "value", days, 0, "UTC", tags))
+        yes_amounts = [amounts[d] for d in yes if amounts.get(d)]
+        mean_amount = round(sum(yes_amounts) / len(yes_amounts), 2) if yes_amounts else None
+
+        outcomes = []
+        for m in outcome_metrics:
+            by_date = outcome_by_metric[m]
+            yes_values = [by_date[shift(d)] for d in yes if shift(d) in by_date]
+            no_values = [by_date[shift(d)] for d in no if shift(d) in by_date]
+            outcomes.append(_compare_groups(m, yes_values, no_values))
+
+        analyzable = any(o.direction != "not_enough_days" for o in outcomes)
+        note = None
+        if not yes:
+            note = f"Never logged 'yes' in the last {days} days, so there is nothing to compare."
+        elif not no:
+            note = f"Never logged 'no' in the last {days} days, so there is nothing to compare against."
+        elif any(o.low_confidence for o in outcomes if o.direction != "not_enough_days"):
+            note = (
+                f"Based on only {len(yes)} 'yes' and {len(no)} 'no' day(s): treat as a hint until each group "
+                f"has at least {LIFESTYLE_CONFIDENT_DAYS_PER_GROUP} days."
+            )
+        elif not analyzable:
+            note = (
+                f"Only {len(yes)} 'yes' and {len(no)} 'no' day(s) logged; each group needs at least "
+                f"{LIFESTYLE_MIN_DAYS_PER_GROUP} days with outcome data. Keep logging to get a result."
+            )
+        results.append(
+            LifestyleBehaviorEffect(
+                behavior=behavior,
+                yes_days=len(yes),
+                no_days=len(no),
+                mean_amount_on_yes_days=mean_amount,
+                analyzable=analyzable,
+                note=note,
+                outcomes=outcomes,
+            )
+        )
+
+    if not results:
+        raise HTTPException(status_code=404, detail=f"No lifestyle journal entries in the last {days} days.")
+
+    return LifestyleEffectsResponse(
+        days=days, lag_days=lag_days, min_days_per_group=LIFESTYLE_MIN_DAYS_PER_GROUP, behaviors=results
+    )
 
 # Circadian rest-activity rhythm (nonparametric actigraphy analysis).
 # Genuinely different from /health-sleep-regularity: that measures
