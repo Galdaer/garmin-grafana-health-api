@@ -93,11 +93,14 @@ def _parse_influx_time(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def _influx_series(query: str) -> Optional[list]:
+def _influx_series(query: str, epoch: Optional[str] = None) -> Optional[list]:
+    params = {**_INFLUX_PARAMS, "q": query}
+    if epoch:
+        params["epoch"] = epoch
     try:
         resp = requests.get(
             f"{INFLUXDB_URL}/query",
-            params={**_INFLUX_PARAMS, "q": query},
+            params=params,
             timeout=QUERY_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
@@ -105,6 +108,23 @@ def _influx_series(query: str) -> Optional[list]:
     except requests.RequestException as e:
         raise DatabaseError("query", e)
     return data.get("results", [{}])[0].get("series")
+
+
+def _line_escape(value: str, measurement: bool = False) -> str:
+    """Line-protocol escaping for a measurement name, tag key, tag value or
+    field key."""
+    value = value.replace("\\", "\\\\").replace(",", "\\,").replace(" ", "\\ ")
+    return value if measurement else value.replace("=", "\\=")
+
+
+def _line_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return f"{value}i"
+    if isinstance(value, float):
+        return repr(value)
+    return '"' + escape_influx_string_field(str(value)) + '"'
 
 
 def escape_influx_string_field(value: str) -> str:
@@ -199,6 +219,90 @@ class _InfluxBackend:
             return []
         return [(t, text) for t, text in series[0]["values"]]
 
+    def write_points(self, measurement, points):
+        lines = []
+        for ts_ns, tags, fields in points:
+            key = _line_escape(measurement, measurement=True)
+            for k in sorted(tags):
+                if tags[k] not in (None, ""):
+                    key += f",{_line_escape(k)}={_line_escape(str(tags[k]))}"
+            values = ",".join(
+                f"{_line_escape(k)}={_line_value(v)}" for k, v in fields.items() if v is not None
+            )
+            if values:
+                lines.append(f"{key} {values} {int(ts_ns)}")
+        if not lines:
+            return
+        try:
+            resp = requests.post(
+                f"{INFLUXDB_URL}/write", params=_INFLUX_PARAMS, data="\n".join(lines).encode(),
+                timeout=QUERY_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            raise DatabaseError("write", e)
+
+    def select_rows(self, measurement, columns, tags, since, start_ns, end_ns, descending, limit):
+        conditions = [f"{_influx_ident(k)} = {_influx_string(v)}" for k, v in (tags or {}).items()]
+        if since is not None:
+            conditions.append(f"time > now()-{_influx_duration(since)}")
+        if start_ns is not None:
+            conditions.append(f"time >= {int(start_ns)}")
+        if end_ns is not None:
+            conditions.append(f"time <= {int(end_ns)}")
+        query = f"SELECT {', '.join(map(_influx_ident, columns))} FROM {_influx_ident(measurement)}"
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += f" ORDER BY time {'DESC' if descending else 'ASC'}"
+        if limit is not None:
+            query += f" LIMIT {int(limit)}"
+        # epoch=ns: exact integer times, so a row can be deleted by its time.
+        series = _influx_series(query, epoch="ns")
+        if not series:
+            return []
+        names = series[0]["columns"]
+        return [dict(zip(["time_ns", *names[1:]], row)) for row in series[0]["values"]]
+
+    def delete_point(self, measurement, time_ns, tags):
+        conditions = [f"time = {int(time_ns)}"]
+        conditions += [f"{_influx_ident(k)} = {_influx_string(v)}" for k, v in tags.items()]
+        query = f"DELETE FROM {_influx_ident(measurement)} WHERE " + " AND ".join(conditions)
+        try:
+            resp = requests.post(
+                f"{INFLUXDB_URL}/query", params={**_INFLUX_PARAMS, "q": query}, timeout=QUERY_TIMEOUT_SECONDS
+            )
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            raise DatabaseError("delete", e)
+
+    def distinct_tag_values(self, measurements, tag, since, tags):
+        conditions = [f"{_influx_ident(k)} = {_influx_string(v)}" for k, v in (tags or {}).items()]
+        if since is not None:
+            conditions.append(f"time > now()-{_influx_duration(since)}")
+        query = (
+            f"SHOW TAG VALUES FROM {', '.join(map(_influx_ident, measurements))} "
+            f"WITH KEY = {_influx_ident(tag)}"
+        )
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        # One series per measurement.
+        return sorted({v for s in _influx_series(query) or [] for _, v in s["values"]})
+
+    def tag_summaries(self, measurement, field, tag, since):
+        where = f"WHERE time > now()-{_influx_duration(since)} GROUP BY {_influx_ident(tag)}"
+        f = _influx_ident(field)
+        agg = _influx_series(f"SELECT count({f}), sum({f}) FROM {_influx_ident(measurement)} {where}") or []
+        first = _influx_series(f"SELECT first({f}) FROM {_influx_ident(measurement)} {where}") or []
+        # first() is a selector: its row's time is the first point's time.
+        starts = {s["tags"][tag]: _parse_influx_time(s["values"][0][0]) for s in first}
+        out = {}
+        for s in agg:
+            value = s["tags"][tag]
+            _, count, total = s["values"][0]
+            if value in starts and count:
+                out[value] = (starts[value], int(count), float(total))
+        return out
+
 
 # ---------------------------------------------------------------------------
 # PostgreSQL (garmin-grafana's DATABASE_BACKEND=postgres)
@@ -214,6 +318,21 @@ class _PostgresBackend:
         self.psycopg = psycopg
         self.sql = sql
 
+    def _connect(self, autocommit=True):
+        return self.psycopg.connect(
+            host=POSTGRES_HOST,
+            port=POSTGRES_PORT,
+            user=POSTGRES_USER,
+            password=POSTGRES_PASSWORD,
+            dbname=POSTGRES_DATABASE,
+            sslmode=POSTGRES_SSLMODE,
+            connect_timeout=QUERY_TIMEOUT_SECONDS,
+            autocommit=autocommit,
+            # UTC session so timestamps come back unshifted; the statement
+            # timeout matches the InfluxDB HTTP timeout.
+            options=f"-c TimeZone=UTC -c statement_timeout={QUERY_TIMEOUT_SECONDS * 1000}",
+        )
+
     def _run(self, query, params=(), action="query"):
         """Runs one statement on a fresh autocommit connection and returns
         its rows. For a query, a missing table or column means no data has
@@ -221,19 +340,7 @@ class _PostgresBackend:
         too. For a write it's an error: nothing would have been stored."""
         psycopg = self.psycopg
         try:
-            with psycopg.connect(
-                host=POSTGRES_HOST,
-                port=POSTGRES_PORT,
-                user=POSTGRES_USER,
-                password=POSTGRES_PASSWORD,
-                dbname=POSTGRES_DATABASE,
-                sslmode=POSTGRES_SSLMODE,
-                connect_timeout=QUERY_TIMEOUT_SECONDS,
-                autocommit=True,
-                # UTC session so timestamps come back unshifted; the
-                # statement timeout matches the InfluxDB HTTP timeout.
-                options=f"-c TimeZone=UTC -c statement_timeout={QUERY_TIMEOUT_SECONDS * 1000}",
-            ) as conn:
+            with self._connect() as conn:
                 cur = conn.execute(query, params)
                 return cur.fetchall() if cur.description else []
         except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as e:
@@ -325,6 +432,171 @@ class _PostgresBackend:
         )
         return [(format_time(t), text) for t, text in self._run(query, (since,))]
 
+    def write_points(self, measurement, points):
+        """garmin-grafana's own PostgreSQL layout, so a table created here
+        and one created by garmin-grafana (or its migration script) are
+        interchangeable: time timestamptz, one text column per tag (empty
+        string when absent), one column per field typed by its first
+        value, a unique index on time plus every tag, and the tag list in
+        the table comment. Writing the same time and tags again updates
+        the fields, as InfluxDB does."""
+        sql = self.sql
+        rows = [
+            (_ns_to_datetime(ts_ns), {k: str(v) for k, v in tags.items() if v not in (None, "")},
+             {k: v for k, v in fields.items() if v is not None})
+            for ts_ns, tags, fields in points
+        ]
+        rows = [r for r in rows if r[2]]
+        if not rows:
+            return
+        tag_names = sorted({k for _, tags, _ in rows for k in tags})
+        field_types: dict[str, str] = {}
+        for _, _, fields in rows:
+            for k, v in fields.items():
+                field_types.setdefault(k, _pg_type(v))
+        table = sql.Identifier(measurement)
+        try:
+            with self._connect(autocommit=False) as conn:
+                columns = dict(conn.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s", (measurement,)).fetchall())
+                comment = conn.execute(
+                    "SELECT obj_description(to_regclass(%s), 'pg_class')", (table.as_string(conn),)
+                ).fetchone()[0] or ""
+                known_tags = [t for t in comment.removeprefix("tags:").split(",") if t] if comment.startswith("tags:") else []
+                created = not columns
+                if created:
+                    conn.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} (time timestamptz NOT NULL)").format(table))
+                new_tags = [t for t in tag_names if t not in known_tags]
+                for tag in new_tags:
+                    conn.execute(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} text NOT NULL DEFAULT ''").format(
+                        table, sql.Identifier(tag)))
+                for name, want in field_types.items():
+                    have = columns.get(name)
+                    if have is None:
+                        conn.execute(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}").format(
+                            table, sql.Identifier(name), sql.SQL(want)))
+                    elif have == "bigint" and want == "double precision":
+                        conn.execute(sql.SQL("ALTER TABLE {} ALTER COLUMN {} TYPE double precision").format(
+                            table, sql.Identifier(name)))
+                all_tags = known_tags + new_tags
+                index = f"{measurement}_series_key"
+                has_index = conn.execute(
+                    "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = %s", (index,)
+                ).fetchone()
+                key = sql.SQL(", ").join(map(sql.Identifier, ["time", *all_tags]))
+                if created or new_tags or not has_index:
+                    conn.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(index)))
+                    conn.execute(sql.SQL("CREATE UNIQUE INDEX {} ON {} ({})").format(sql.Identifier(index), table, key))
+                    conn.execute(sql.SQL("COMMENT ON TABLE {} IS {}").format(table, sql.Literal("tags:" + ",".join(all_tags))))
+                names = list(field_types)
+                stmt = sql.SQL("INSERT INTO {t} ({c}) VALUES ({v}) ON CONFLICT ({k}) DO UPDATE SET {u}").format(
+                    t=table,
+                    c=sql.SQL(", ").join(map(sql.Identifier, ["time", *all_tags, *names])),
+                    v=sql.SQL(", ").join(sql.Placeholder() * (1 + len(all_tags) + len(names))),
+                    k=key,
+                    # A field left out of one row keeps its stored value.
+                    u=sql.SQL(", ").join(
+                        sql.SQL("{0} = COALESCE(EXCLUDED.{0}, {1}.{0})").format(sql.Identifier(n), table) for n in names
+                    ),
+                )
+                with conn.cursor() as cur:
+                    cur.executemany(stmt, [
+                        [ts, *(tags.get(t, "") for t in all_tags), *(fields.get(n) for n in names)]
+                        for ts, tags, fields in rows
+                    ])
+        except self.psycopg.Error as e:
+            raise DatabaseError("write", e)
+
+    def select_rows(self, measurement, columns, tags, since, start_ns, end_ns, descending, limit):
+        sql = self.sql
+        where, params = [], []
+        for k, v in (tags or {}).items():
+            where.append(sql.SQL("{} = %s").format(sql.Identifier(k)))
+            params.append(v)
+        if since is not None:
+            where.append(sql.SQL("time > now() - %s"))
+            params.append(since)
+        if start_ns is not None:
+            where.append(sql.SQL("time >= %s"))
+            params.append(_ns_to_datetime(start_ns))
+        if end_ns is not None:
+            where.append(sql.SQL("time <= %s"))
+            params.append(_ns_to_datetime(end_ns))
+        query = sql.SQL("SELECT time, {cols} FROM {table}").format(
+            cols=sql.SQL(", ").join(map(sql.Identifier, columns)), table=sql.Identifier(measurement))
+        if where:
+            query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(where)
+        query += sql.SQL(" ORDER BY time DESC" if descending else " ORDER BY time ASC")
+        if limit is not None:
+            query += sql.SQL(" LIMIT %s")
+            params.append(int(limit))
+        return [
+            {"time_ns": _datetime_to_ns(row[0]), **{c: (v if v != "" else None) for c, v in zip(columns, row[1:])}}
+            for row in self._run(query, params)
+        ]
+
+    def delete_point(self, measurement, time_ns, tags):
+        sql = self.sql
+        where = [sql.SQL("time = %s")]
+        params = [_ns_to_datetime(time_ns)]
+        for k, v in tags.items():
+            where.append(sql.SQL("{} = %s").format(sql.Identifier(k)))
+            params.append(v)
+        query = sql.SQL("DELETE FROM {} WHERE ").format(sql.Identifier(measurement)) + sql.SQL(" AND ").join(where)
+        self._run(query, params, action="delete")
+
+    def distinct_tag_values(self, measurements, tag, since, tags):
+        sql = self.sql
+        values = set()
+        for measurement in measurements:
+            where, params = [sql.SQL("{} <> ''").format(sql.Identifier(tag))], []
+            for k, v in (tags or {}).items():
+                where.append(sql.SQL("{} = %s").format(sql.Identifier(k)))
+                params.append(v)
+            if since is not None:
+                where.append(sql.SQL("time > now() - %s"))
+                params.append(since)
+            query = sql.SQL("SELECT DISTINCT {tag} FROM {table} WHERE ").format(
+                tag=sql.Identifier(tag), table=sql.Identifier(measurement)) + sql.SQL(" AND ").join(where)
+            # Each table separately: one that doesn't exist yet adds nothing.
+            values.update(r[0] for r in self._run(query, params))
+        return sorted(values)
+
+    def tag_summaries(self, measurement, field, tag, since):
+        sql = self.sql
+        query = sql.SQL(
+            "SELECT {tag}, min(time), count({field}), sum({field}) FROM {table} "
+            "WHERE {field} IS NOT NULL AND time > now() - %s GROUP BY {tag}"
+        ).format(tag=sql.Identifier(tag), field=sql.Identifier(field), table=sql.Identifier(measurement))
+        return {
+            value: (start, int(count), float(total))
+            for value, start, count, total in self._run(query, (since,))
+            if count
+        }
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _ns_to_datetime(ts_ns: int) -> datetime:
+    # PostgreSQL keeps microseconds; the rest of a nanosecond time is dropped.
+    return _EPOCH + timedelta(microseconds=int(ts_ns) // 1000)
+
+
+def _datetime_to_ns(dt: datetime) -> int:
+    return ((dt - _EPOCH) // timedelta(microseconds=1)) * 1000
+
+
+def _pg_type(value) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "bigint"
+    if isinstance(value, float):
+        return "double precision"
+    return "text"
+
 
 _backend = _PostgresBackend() if DATABASE_BACKEND == "postgres" else _InfluxBackend()
 
@@ -386,3 +658,47 @@ def write_annotation(ts_ns: int, text: str) -> None:
 def list_annotations(since: timedelta) -> list[tuple[str, str]]:
     """(RFC 3339 UTC timestamp, text) for each annotation, oldest first."""
     return _backend.list_annotations(since)
+
+
+def write_points(measurement: str, points: list[tuple[int, dict, dict]]) -> None:
+    """Write (time in ns, tags, fields) points in one batch. Writing the same
+    time and tags again replaces the fields given, on both backends."""
+    _backend.write_points(measurement, points)
+
+
+def select_rows(
+    measurement: str,
+    columns: list[str],
+    tags: Optional[dict[str, str]] = None,
+    since: Optional[timedelta] = None,
+    start_ns: Optional[int] = None,
+    end_ns: Optional[int] = None,
+    descending: bool = False,
+    limit: Optional[int] = None,
+) -> list[dict]:
+    """Rows of the given field and tag columns, each with its exact time as
+    time_ns (usable with delete_point), filtered by tag values and time."""
+    return _backend.select_rows(measurement, columns, tags, since, start_ns, end_ns, descending, limit)
+
+
+def delete_point(measurement: str, time_ns: int, tags: dict[str, str]) -> None:
+    """Delete the point at exactly time_ns (as select_rows returned it) with
+    these tag values."""
+    _backend.delete_point(measurement, time_ns, tags)
+
+
+def distinct_tag_values(
+    measurements: list[str],
+    tag: str,
+    since: Optional[timedelta] = None,
+    tags: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """Every value of `tag` across the measurements, optionally only points
+    newer than `since` and matching other tag values."""
+    return _backend.distinct_tag_values(measurements, tag, since, tags)
+
+
+def tag_summaries(measurement: str, field: str, tag: str, since: timedelta) -> dict[str, tuple[datetime, int, float]]:
+    """Per value of `tag`: (time of its first point, count and sum of
+    `field`) over the last `since`."""
+    return _backend.tag_summaries(measurement, field, tag, since)

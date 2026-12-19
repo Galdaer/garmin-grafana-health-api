@@ -9,6 +9,25 @@ services:
     ports:
       - "127.0.0.1:8011:8011"  # LAN/localhost only - the API has no login of its own
 
+  # Optional: R-R interval extractor for chest-strap HRV (morning HRV, Sample
+  # Entropy, DFA alpha1). Same image, second process. It reads garmin-grafana's
+  # Garmin Connect tokens through a read-only mount and never writes them.
+  rr-extractor:
+    build: ./api
+    container_name: garmin-grafana-rr-extractor
+    restart: unless-stopped
+    profiles: ["chest-strap"]
+    env_file: .env
+    command: ["uvicorn", "rr_extractor:app", "--host", "0.0.0.0", "--port", "8014"]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8014/health"]
+      interval: 30s
+      timeout: 5s
+    volumes:
+      - ${GARMIN_TOKENS_PATH:-../garmin-grafana/garminconnect-tokens}:/tokens:ro
+    ports:
+      - "127.0.0.1:8014:8014"
+
   # Optional: MCP server over HTTP for clients that can't launch a local
   # process. Most people run the MCP server over stdio instead (see README).
   health-mcp:

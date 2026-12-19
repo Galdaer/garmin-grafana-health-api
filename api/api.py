@@ -18,7 +18,7 @@ import os
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Literal, Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 import requests
@@ -56,6 +56,23 @@ MEASUREMENT_BY_METRIC = {
     "fitnessAge": "FitnessAge",
 }
 
+# Blood pressure logged through POST /heart-vitals and R-R intervals written
+# by rr_extractor.py. garmin-grafana itself writes neither.
+BP_MEASUREMENT = "HeartVitalsManual"
+RR_MEASUREMENT = "HRV_RR_Intervals"
+
+# Metric name -> (field, posture tag) for the logged blood pressure. Both
+# postures share field names, so a bare field would average sitting and
+# standing readings together.
+HEART_VITALS_FIELD_AND_POSTURE = {
+    "bp_systolic_sitting": ("systolic", "sitting"),
+    "bp_diastolic_sitting": ("diastolic", "sitting"),
+    "bp_pulse_sitting": ("pulse", "sitting"),
+    "bp_systolic_standing": ("systolic", "standing"),
+    "bp_diastolic_standing": ("diastolic", "standing"),
+    "bp_pulse_standing": ("pulse", "standing"),
+}
+
 # VO2_Max and FitnessAge are written by garmin-fetch-data with a literal
 # 00:00:00Z timestamp representing "the summary value for this UTC date" -
 # not a real event time. Applying the local-timezone clause to these would
@@ -73,6 +90,7 @@ EXPECTED_CADENCE_DAYS = {
     "SleepSummary": 1,
     "VO2_Max": 7,  # Garmin computes this roughly weekly, not daily
     "FitnessAge": 1,
+    BP_MEASUREMENT: None,  # logged by hand: gaps are normal, no gap checks
 }
 
 # How many days old the latest point can be before flagging staleness.
@@ -81,6 +99,7 @@ STALENESS_THRESHOLD_DAYS = {
     "SleepSummary": 2,
     "VO2_Max": 14,
     "FitnessAge": 2,
+    BP_MEASUREMENT: 14,
 }
 
 # Optional extension module, named by HEALTH_API_EXTENSION, for metrics
@@ -88,14 +107,19 @@ STALENESS_THRESHOLD_DAYS = {
 # a tag-filtered field, or a ratio of two fields (see the README's "Custom
 # metrics"). Loaded here, before MetricName fixes the list of valid names.
 # It may also define EXTRA_SUMMARY_METRICS for /health-summary.
-#   EXTRA_METRICS = {"bp_systolic_sitting": {"measurement": "BloodPressure",
-#       "field": "systolic", "tags": {"posture": "sitting"}},
+#   EXTRA_METRICS = {"weight_kg": {"measurement": "Scale"},
+#       "left_arm_systolic": {"measurement": "BP", "field": "systolic", "tags": {"arm": "left"}},
 #       "fat_to_muscle": {"measurement": "Scale", "ratio": ("fat", "muscle")}}
-#   EXTRA_CADENCE_DAYS / EXTRA_STALENESS_DAYS = {"BloodPressure": 14}
+#   EXTRA_CADENCE_DAYS / EXTRA_STALENESS_DAYS = {"Scale": 14}
 EXTENSION = (
     importlib.import_module(os.environ["HEALTH_API_EXTENSION"]) if os.environ.get("HEALTH_API_EXTENSION") else None
 )
-METRIC_QUERIES: dict[str, dict] = {}
+METRIC_QUERIES: dict[str, dict] = {
+    name: {"measurement": BP_MEASUREMENT, "field": field, "tags": {"posture": posture}}
+    for name, (field, posture) in HEART_VITALS_FIELD_AND_POSTURE.items()
+}
+for _name, _spec in METRIC_QUERIES.items():
+    MEASUREMENT_BY_METRIC[_name] = _spec["measurement"]
 if EXTENSION is not None:
     for _name, _spec in getattr(EXTENSION, "EXTRA_METRICS", {}).items():
         MEASUREMENT_BY_METRIC[_name] = _spec["measurement"]
@@ -560,10 +584,16 @@ def get_health_trend(
 READINESS_BASELINE_DAYS = 30
 # Input weights. Watch resting HR tracks ECG closely, but single-night
 # wrist HRV is much less accurate as an absolute number (Sensors, 2026), so
-# wrist HRV counts half.
+# wrist HRV counts half. On a day with a valid morning chest-strap reading
+# (see /health-morning-hrv) AND at least READINESS_CHEST_MIN_BASELINE
+# earlier readings in the baseline window, that ECG lnRMSSD replaces wrist
+# HRV at full weight. Otherwise (no chest strap, or mornings skipped) wrist
+# HRV is used, so nothing breaks.
 READINESS_WEIGHT_RHR = 1.0
 READINESS_WEIGHT_SLEEP = 1.0
 READINESS_WEIGHT_HRV_WRIST = 0.5
+READINESS_WEIGHT_HRV_CHEST = 1.0
+READINESS_CHEST_MIN_BASELINE = 5
 
 
 class ReadinessIndexResponse(BaseModel):
@@ -578,17 +608,10 @@ class ReadinessIndexResponse(BaseModel):
     sleep_score_z_score: float
     baseline_days: int
     baseline_point_count: int
-    hrv_source: str = "wrist_overnight"
+    hrv_source: Literal["wrist_overnight", "chest_strap_morning"] = "wrist_overnight"
     hrv_weight: float = READINESS_WEIGHT_HRV_WRIST
     wrist_hrv_value: Optional[float] = None
     wrist_hrv_z_score: Optional[float] = None
-
-
-# Optional hook for a better HRV source than the watch's overnight value
-# (for example a morning chest-strap reading). Called with the latest date;
-# returns None to keep the wrist value, or a dict with value, z_score,
-# baseline_point_count, source and weight. Set by an extension module.
-READINESS_HRV_OVERRIDE: Optional[Callable[[str], Optional[dict]]] = None
 
 
 def _zscore_against_baseline(latest_value: float, baseline_values: list[float], log_transform: bool = False) -> float:
@@ -930,7 +953,9 @@ def get_health_readiness():
     sleep score (weight 1) and HRV, each against that metric's own previous
     30 days (today excluded; baseline_point_count = smallest n). HRV is the
     watch's overnight value at weight 0.5 (wrist HRV is unreliable as an
-    absolute number). readiness_z_score <= -0.5 =
+    absolute number), unless today has a morning chest-strap reading and at
+    least 5 earlier ones exist, in which case that ECG lnRMSSD is used at
+    weight 1 (hrv_source says which). readiness_z_score <= -0.5 =
     possible_incomplete_recovery, >= +0.5 = well_recovered, else typical.
     404s if any metric has no data; 422s if fewer than 2 baseline points."""
     inputs: dict[str, tuple[float, float, bool]] = {}  # metric -> (latest, z, flip_sign)
@@ -971,15 +996,21 @@ def get_health_readiness():
 
     wrist_hrv_value, wrist_hrv_z, _ = inputs["avgOvernightHrv"]
     hrv_value, hrv_z = wrist_hrv_value, wrist_hrv_z
-    hrv_source = "wrist_overnight"
+    hrv_source: Literal["wrist_overnight", "chest_strap_morning"] = "wrist_overnight"
     hrv_weight = READINESS_WEIGHT_HRV_WRIST
-    override = READINESS_HRV_OVERRIDE(latest_date) if READINESS_HRV_OVERRIDE else None
-    if override is not None:
-        hrv_z = override["z_score"]
-        hrv_value = override["value"] or hrv_value
-        hrv_source = override["source"]
-        hrv_weight = override["weight"]
-        baseline_point_counts["avgOvernightHrv"] = override["baseline_point_count"]
+    try:
+        morning = [r for r in collect_morning_hrv(READINESS_BASELINE_DAYS + 1) if r.ln_rmssd is not None]
+    except (HTTPException, db.DatabaseError):
+        morning = []  # R-R data unavailable - fall back to wrist HRV, never fail readiness
+    today_reading = next((r for r in morning if r.date == latest_date), None)
+    chest_baseline = [r.ln_rmssd for r in morning if r.date != latest_date and r.ln_rmssd is not None]
+    if today_reading is not None and today_reading.ln_rmssd is not None \
+            and len(chest_baseline) >= READINESS_CHEST_MIN_BASELINE:
+        hrv_z = _zscore_against_baseline(today_reading.ln_rmssd, chest_baseline)  # already log
+        hrv_value = today_reading.rmssd_ms or hrv_value
+        hrv_source = "chest_strap_morning"
+        hrv_weight = READINESS_WEIGHT_HRV_CHEST
+        baseline_point_counts["avgOvernightHrv"] = len(chest_baseline)
 
     weighted = (
         READINESS_WEIGHT_RHR * inputs["restingHeartRate"][1]
@@ -2509,6 +2540,998 @@ def list_available_metrics():
             for name, measurement in MEASUREMENT_BY_METRIC.items()
         ]
     }
+
+
+# ---------------------------------------------------------------------------
+# Chest-strap HRV (needs rr_extractor.py) and blood-pressure logging
+# ---------------------------------------------------------------------------
+
+# Morning chest-strap HRV. Wrist HRV is fine for
+# trends against a personal baseline but not as an absolute number: vs ECG,
+# a Garmin Forerunner 955's single HRV readings were off by -43% to +118%
+# (reading lower as true HRV rises) while resting HR agreed within ~0.5 bpm
+# (Sensors, Oct 2026), and the error direction differs between people
+# (Sinichi et al., 2026 preprint); other watch models weren't tested. A
+# short seated HRM-200 recording each morning gives ECG
+# beat timing instead. Standard practice (Esco, JFMK 2026; Plews et al.
+# 2013/2014): lnRMSSD, judged as a 7-day rolling mean and 7-day CV rather
+# than single days. Plews et al. (IJSPP 2014) found ~3 readings a week
+# enough for a valid weekly mean, so missing days are expected and handled:
+# the weekly values are only reported with >= 3 readings in the last 7 days,
+# and readiness only uses today's reading when one exists.
+MORNING_HRV_START_HOUR = 4  # local time window in which a recording counts as "morning"
+MORNING_HRV_END_HOUR = 12
+MORNING_HRV_MIN_SECONDS = 120  # 2-10 minute recordings; the walk-length activities are excluded
+MORNING_HRV_MAX_SECONDS = 600
+MORNING_HRV_MAX_MEAN_HR = 100  # seated rest; excludes a short morning jog
+MORNING_HRV_STABILISE_SECONDS = 60  # first minute discarded while HR settles
+MORNING_HRV_MIN_ANALYSED_SECONDS = 60
+MORNING_HRV_MAX_PCT_CORRECTED = 5.0
+MORNING_HRV_WEEKLY_MIN_READINGS = 3
+
+
+class MorningHrvReading(BaseModel):
+    date: str  # local date of the recording
+    activity_id: str
+    start_local: str
+    duration_seconds: float
+    analysed_seconds: float
+    mean_hr: float
+    pct_beats_corrected: float
+    rmssd_ms: Optional[float] = None
+    ln_rmssd: Optional[float] = None
+    skipped_reason: Optional[str] = None
+
+
+class MorningHrvResponse(BaseModel):
+    days: int
+    readings: list[MorningHrvReading]  # one per day (the first morning recording), oldest first
+    valid_reading_count: int
+    last_7_days_count: int
+    weekly_sufficient: bool  # >= MORNING_HRV_WEEKLY_MIN_READINGS in the last 7 days
+    ln_rmssd_7d_mean: Optional[float] = None
+    ln_rmssd_7d_cv_pct: Optional[float] = None
+    note: str
+
+
+def _rr_activity_summaries(days: int) -> list[tuple[str, datetime, int, float]]:
+    """(activity_id, first-beat time UTC, beat count, total seconds) for each
+    activity with R-R data in the last `days` days."""
+    summaries = db.tag_summaries(RR_MEASUREMENT, "RRInterval", "ActivityID", timedelta(days=days))
+    out = [(aid, start, count, total) for aid, (start, count, total) in summaries.items()]
+    return sorted(out, key=lambda t: t[1])
+
+
+def compute_morning_rmssd(rr: list[float]) -> tuple[Optional[float], float, float, Optional[str]]:
+    """RMSSD (ms) of a seated recording after dropping the first minute.
+    Returns (rmssd_ms or None, analysed seconds, pct corrected, skip reason)."""
+    t = 0.0
+    start_idx = len(rr)
+    for i, v in enumerate(rr):
+        if t >= MORNING_HRV_STABILISE_SECONDS:
+            start_idx = i
+            break
+        t += v
+    corrected, flags, _ = correct_rr_artifacts(rr)
+    seg, seg_flags = corrected[start_idx:], flags[start_idx:]
+    analysed = sum(seg)
+    pct = round(100 * sum(seg_flags) / len(seg_flags), 2) if seg_flags else 0.0
+    if analysed < MORNING_HRV_MIN_ANALYSED_SECONDS or len(seg) < 3:
+        return None, analysed, pct, f"only {analysed:.0f} s after the first minute (< {MORNING_HRV_MIN_ANALYSED_SECONDS} s)"
+    if pct > MORNING_HRV_MAX_PCT_CORRECTED:
+        return None, analysed, pct, f"{pct}% beats corrected (> {MORNING_HRV_MAX_PCT_CORRECTED}%)"
+    diffs = [(b - a) * 1000 for a, b in zip(seg, seg[1:])]
+    rmssd = math.sqrt(sum(d * d for d in diffs) / len(diffs))
+    return rmssd, analysed, pct, None
+
+
+def collect_morning_hrv(days: int) -> list[MorningHrvReading]:
+    tz = ZoneInfo(LOCAL_TZ)
+    by_date: dict[str, MorningHrvReading] = {}
+    for aid, start_utc, count, total in _rr_activity_summaries(days):
+        local = start_utc.astimezone(tz)
+        if not (MORNING_HRV_START_HOUR <= local.hour < MORNING_HRV_END_HOUR):
+            continue
+        if not (MORNING_HRV_MIN_SECONDS <= total <= MORNING_HRV_MAX_SECONDS):
+            continue
+        mean_hr = 60 * count / total
+        if mean_hr > MORNING_HRV_MAX_MEAN_HR:
+            continue
+        date = local.date().isoformat()
+        if date in by_date:
+            continue  # first morning recording of the day only
+        _, rr = _fetch_rr_series(int(aid))
+        rmssd, analysed, pct, reason = compute_morning_rmssd(rr)
+        by_date[date] = MorningHrvReading(
+            date=date,
+            activity_id=aid,
+            start_local=local.strftime("%Y-%m-%d %H:%M"),
+            duration_seconds=round(total, 1),
+            analysed_seconds=round(analysed, 1),
+            mean_hr=round(mean_hr, 1),
+            pct_beats_corrected=pct,
+            rmssd_ms=round(rmssd, 2) if rmssd is not None else None,
+            ln_rmssd=round(math.log(rmssd), 4) if rmssd else None,
+            skipped_reason=reason,
+        )
+    return [by_date[d] for d in sorted(by_date)]
+
+
+@app.get("/health-morning-hrv", response_model=MorningHrvResponse)
+def get_health_morning_hrv(days: int = Query(30, ge=7, le=365, description="Look-back window in days")):
+    """Morning HRV from short seated chest-strap (HRM-200) recordings - ECG
+    beat timing, more trustworthy as an absolute number than the watch's
+    overnight wrist HRV. A recording counts when it starts 04:00-12:00 local,
+    lasts 2-10 minutes and averages under 100 bpm; the first is used if
+    there are several that day. The first minute is discarded while HR
+    settles; the rest is artifact-corrected and skipped if > 5% of beats
+    needed correction. Reports RMSSD (ms) and lnRMSSD per day over the last
+    `days` days, plus the 7-day mean and 7-day CV (SD/mean x 100) of
+    lnRMSSD - only when there are >= 3 readings in the last 7 days
+    (weekly_sufficient; Plews et al. 2014 found ~3 a week enough). Missing
+    days are normal and not an error."""
+    readings = collect_morning_hrv(days)
+    valid = [r for r in readings if r.ln_rmssd is not None]
+    cutoff = (datetime.now(ZoneInfo(LOCAL_TZ)).date() - timedelta(days=6)).isoformat()
+    last7 = [r.ln_rmssd for r in valid if r.date >= cutoff and r.ln_rmssd is not None]
+    sufficient = len(last7) >= MORNING_HRV_WEEKLY_MIN_READINGS
+    mean7 = cv7 = None
+    if sufficient:
+        mean7 = statistics.mean(last7)
+        cv7 = 100 * statistics.stdev(last7) / mean7 if len(last7) >= 2 and mean7 else None
+    if not valid:
+        note = (
+            "No morning chest-strap HRV readings yet. Record 3-5 minutes seated with the HRM-200 soon after "
+            "waking; about 3 mornings a week is enough for a weekly value."
+        )
+    elif not sufficient:
+        note = (
+            f"{len(last7)} reading(s) in the last 7 days - at least {MORNING_HRV_WEEKLY_MIN_READINGS} are needed "
+            "for a weekly mean and CV, so readiness falls back to wrist HRV except on days with a reading."
+        )
+    else:
+        note = f"{len(last7)} readings in the last 7 days: weekly lnRMSSD mean and CV are valid."
+    return MorningHrvResponse(
+        days=days,
+        readings=readings,
+        valid_reading_count=len(valid),
+        last_7_days_count=len(last7),
+        weekly_sufficient=sufficient,
+        ln_rmssd_7d_mean=round(mean7, 4) if mean7 is not None else None,
+        ln_rmssd_7d_cv_pct=round(cv7, 2) if cv7 is not None else None,
+        note=note,
+    )
+
+
+class HeartVitalsRequest(BaseModel):
+    posture: Literal["sitting", "standing"]
+    systolic: float
+    diastolic: float
+    pulse: float
+    timestamp: Optional[str] = None  # ISO 8601; defaults to now
+
+
+# AHA/ACC blood pressure categories. The four categories and thresholds
+# come from the 2017 guideline (Whelton et al. 2018, Hypertension
+# 71(6):e13-e115) and were kept unchanged by the 2025 AHA/ACC High Blood
+# Pressure Guideline (Aug 2025). The category is whichever of
+# systolic/diastolic falls into the HIGHER category - e.g. 128/85 is Stage 1
+# (from diastolic, since 128 alone would only be Elevated).
+# >180 and/or >120 is labelled "Severe Hypertension", the 2025 guideline's
+# term (it replaced "hypertensive urgency"; this code called it
+# "Hypertensive Crisis" before that). Without symptoms or organ damage
+# the guideline treats it as an outpatient issue, with timely evaluation and
+# oral treatment, not an emergency. Symptoms (chest pain, vision change,
+# confusion, weakness) make it a hypertensive emergency, which this function
+# can't know about - so don't over-alarm on the number in isolation.
+# The 2025 guideline also sets a treatment target under 130/80 and asks
+# that home readings use a validated cuff (validatebp.org).
+BPCategory = Literal["Normal", "Elevated", "Stage 1 Hypertension", "Stage 2 Hypertension", "Severe Hypertension"]
+
+
+def classify_bp_category(systolic: float, diastolic: float) -> BPCategory:
+    if systolic > 180 or diastolic > 120:
+        return "Severe Hypertension"
+    if systolic >= 140 or diastolic >= 90:
+        return "Stage 2 Hypertension"
+    if systolic >= 130 or diastolic >= 80:
+        return "Stage 1 Hypertension"
+    if systolic >= 120:
+        return "Elevated"
+    return "Normal"
+
+
+class OrthostaticCheck(BaseModel):
+    paired_reading_found: bool
+    paired_posture: Optional[Literal["sitting", "standing"]] = None
+    paired_timestamp: Optional[str] = None
+    minutes_apart: Optional[float] = None
+    systolic_delta: Optional[float] = None
+    pulse_delta: Optional[float] = None
+    is_orthostatic_hypotension: Optional[bool] = None
+    note: Optional[str] = None
+
+
+class HeartVitalsResponse(BaseModel):
+    success: bool
+    posture: str
+    systolic: float
+    diastolic: float
+    pulse: float
+    timestamp: str
+    orthostatic_check: OrthostaticCheck
+    # Single-reading category only - informational, NOT the clinically
+    # meaningful diagnostic signal. AHA/AMA home-monitoring guidance bases
+    # a real diagnosis on a MEAN of duplicate readings twice daily over 7
+    # days (threshold >=135/85), not one cuff reading - see
+    # rolling_avg_category on /heart-vitals-history for that.
+    single_reading_category: BPCategory
+
+
+# Standard clinical thresholds for orthostatic hypotension (Freeman et al.
+# 2011 consensus statement): a systolic BP drop of >=20 mmHg OR a heart
+# rate rise of >=30 bpm within ~3 minutes of standing. Since readings here
+# are manually logged (not continuous monitoring), ORTHOSTATIC_PAIR_WINDOW_MINUTES
+# is deliberately more forgiving than the clinical ~3-minute test window -
+# it's the cutoff for treating two manually-logged readings as "the same
+# measurement session" at all, not a claim that this replicates the formal
+# clinical test protocol.
+ORTHOSTATIC_SYSTOLIC_DROP_THRESHOLD = 20
+ORTHOSTATIC_PULSE_RISE_THRESHOLD = 30
+ORTHOSTATIC_PAIR_WINDOW_MINUTES = 15
+
+
+def find_paired_heart_vitals_reading(posture: str, ts: datetime) -> Optional[dict]:
+    """Look for the opposite-posture reading closest in time to `ts`, within
+    ORTHOSTATIC_PAIR_WINDOW_MINUTES. Returns None if none found - the
+    orthostatic delta is only meaningful for readings actually taken as a
+    single sit-then-stand session, not any two readings that happen to
+    fall on the same calendar day."""
+    opposite_posture = "standing" if posture == "sitting" else "sitting"
+    window_start_ns = int((ts - timedelta(minutes=ORTHOSTATIC_PAIR_WINDOW_MINUTES)).timestamp() * 1_000_000_000)
+    window_end_ns = int((ts + timedelta(minutes=ORTHOSTATIC_PAIR_WINDOW_MINUTES)).timestamp() * 1_000_000_000)
+    try:
+        rows = db.select_rows(
+            BP_MEASUREMENT,
+            ["systolic", "diastolic", "pulse"],
+            tags={"posture": opposite_posture},
+            start_ns=window_start_ns,
+            end_ns=window_end_ns,
+        )
+    except db.DatabaseError:
+        return None
+    if not rows:
+        return None
+
+    # Closest in time to the just-logged reading, not just the first match.
+    ts_ns = int(ts.timestamp() * 1_000_000_000)
+    best = None
+    best_diff = None
+    for row in rows:
+        time_ns, systolic, diastolic, pulse = row["time_ns"], row["systolic"], row["diastolic"], row["pulse"]
+        diff = abs(time_ns - ts_ns)
+        if best_diff is None or diff < best_diff:
+            best_diff = diff
+            candidate_ts = datetime.fromtimestamp(time_ns / 1_000_000_000, tz=timezone.utc)
+            best = {
+                "timestamp": candidate_ts.isoformat(),
+                "systolic": systolic,
+                "diastolic": diastolic,
+                "pulse": pulse,
+                "diff_seconds": diff / 1_000_000_000,
+            }
+    return best
+
+
+def compute_orthostatic_check(posture: str, systolic: float, pulse: float, ts: datetime) -> OrthostaticCheck:
+    paired = find_paired_heart_vitals_reading(posture, ts)
+    if paired is None:
+        return OrthostaticCheck(
+            paired_reading_found=False,
+            note=f"No {'standing' if posture == 'sitting' else 'sitting'} reading within {ORTHOSTATIC_PAIR_WINDOW_MINUTES} minutes - orthostatic comparison needs both readings taken close together.",
+        )
+
+    minutes_apart = round(paired["diff_seconds"] / 60, 1)
+    # Delta is always expressed as "standing minus sitting" regardless of
+    # which one was just logged, so the sign is consistent: a real
+    # orthostatic drop is always a NEGATIVE systolic delta and a POSITIVE
+    # pulse delta, matching the clinical convention.
+    if posture == "sitting":
+        systolic_delta = paired["systolic"] - systolic
+        pulse_delta = paired["pulse"] - pulse
+    else:
+        systolic_delta = systolic - paired["systolic"]
+        pulse_delta = pulse - paired["pulse"]
+
+    is_orthostatic = (
+        systolic_delta <= -ORTHOSTATIC_SYSTOLIC_DROP_THRESHOLD
+        or pulse_delta >= ORTHOSTATIC_PULSE_RISE_THRESHOLD
+    )
+
+    return OrthostaticCheck(
+        paired_reading_found=True,
+        paired_posture="standing" if posture == "sitting" else "sitting",
+        paired_timestamp=paired["timestamp"],
+        minutes_apart=minutes_apart,
+        systolic_delta=round(systolic_delta, 1),
+        pulse_delta=round(pulse_delta, 1),
+        is_orthostatic_hypotension=is_orthostatic,
+        note=(
+            f"Systolic {'dropped' if systolic_delta < 0 else 'rose'} {abs(systolic_delta):.0f} mmHg and pulse "
+            f"{'rose' if pulse_delta > 0 else 'dropped'} {abs(pulse_delta):.0f} bpm on standing "
+            f"({'meets' if is_orthostatic else 'below'} the orthostatic hypotension threshold of "
+            f"≥20mmHg systolic drop or ≥30bpm pulse rise)."
+        ),
+    )
+
+
+@app.post("/heart-vitals", response_model=HeartVitalsResponse)
+def log_heart_vitals(req: HeartVitalsRequest):
+    """Log a manually-taken blood pressure + pulse reading (for example
+    from a voice assistant: "log sitting blood pressure X over Y pulse Z").
+    Written to the HeartVitalsManual measurement, tagged by posture. When a reading
+    of the OPPOSITE posture exists within ORTHOSTATIC_PAIR_WINDOW_MINUTES,
+    also computes and returns the orthostatic delta - this is the actual
+    clinical reason to take both a sitting and standing reading, not just
+    "nice to have both.\""""
+    if req.systolic <= 0 or req.diastolic <= 0 or req.pulse <= 0:
+        raise HTTPException(status_code=422, detail="systolic, diastolic, and pulse must all be positive numbers.")
+    if req.diastolic >= req.systolic:
+        raise HTTPException(status_code=422, detail=f"Diastolic ({req.diastolic}) must be less than systolic ({req.systolic}) - check the reading.")
+
+    if req.timestamp is not None:
+        try:
+            ts = datetime.fromisoformat(req.timestamp.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Invalid timestamp '{req.timestamp}' - expected ISO 8601.")
+    else:
+        ts = datetime.now(timezone.utc)
+
+    ts_ns = int(ts.timestamp() * 1_000_000_000)
+    db.write_points(
+        BP_MEASUREMENT,
+        [(ts_ns, {"posture": req.posture},
+          {"systolic": float(req.systolic), "diastolic": float(req.diastolic), "pulse": float(req.pulse)})],
+    )
+
+    orthostatic_check = compute_orthostatic_check(req.posture, req.systolic, req.pulse, ts)
+
+    return HeartVitalsResponse(
+        success=True,
+        posture=req.posture,
+        systolic=req.systolic,
+        diastolic=req.diastolic,
+        pulse=req.pulse,
+        timestamp=ts.isoformat(),
+        orthostatic_check=orthostatic_check,
+        single_reading_category=classify_bp_category(req.systolic, req.diastolic),
+    )
+
+
+class HeartVitalsHistoryEntry(BaseModel):
+    timestamp: str
+    posture: str
+    systolic: float
+    diastolic: float
+    pulse: float
+    orthostatic_check: OrthostaticCheck
+    # Single-reading category - see HeartVitalsResponse's field for the
+    # same "informational, not diagnostic" caveat.
+    single_reading_category: BPCategory
+
+
+class HeartVitalsHistoryResponse(BaseModel):
+    days: int
+    readings: list[HeartVitalsHistoryEntry]
+    orthostatic_hypotension_flagged_count: int
+    # The clinically-meaningful signal per AHA/AMA home-monitoring guidance
+    # (mean of readings over the window, not a single reading) - one
+    # category per posture, keyed "sitting"/"standing". None if a posture
+    # has no readings in the window at all.
+    rolling_avg_category_by_posture: dict[str, Optional[BPCategory]]
+    rolling_avg_systolic_by_posture: dict[str, Optional[float]]
+    rolling_avg_diastolic_by_posture: dict[str, Optional[float]]
+
+
+@app.get("/heart-vitals-history", response_model=HeartVitalsHistoryResponse)
+def get_heart_vitals_history(
+    days: int = Query(7, gt=0, le=730, description="How many days back to list readings"),
+):
+    """List every logged BP/pulse reading in the window, each with its own
+    orthostatic check re-derived against its paired opposite-posture
+    reading (if any) - lets a caller (the weekly summary) ask "was
+    orthostatic hypotension flagged at all this week?" without re-deriving
+    the pairing logic itself. Also computes the rolling-average BP category
+    per posture (AHA/AMA home-monitoring guidance: a real diagnostic
+    threshold is based on a MEAN of readings, not a single one) alongside
+    each individual reading's own single-reading category."""
+    rows = db.select_rows(BP_MEASUREMENT, ["posture", "systolic", "diastolic", "pulse"], since=timedelta(days=days))
+    readings = []
+    flagged_count = 0
+    values_by_posture: dict[str, list[tuple[float, float]]] = {"sitting": [], "standing": []}
+    if rows:
+        for row in rows:
+            time_ns, posture = row["time_ns"], row["posture"]
+            systolic, diastolic, pulse = row["systolic"], row["diastolic"], row["pulse"]
+            ts = datetime.fromtimestamp(time_ns / 1_000_000_000, tz=timezone.utc)
+            oc = compute_orthostatic_check(posture, systolic, pulse, ts)
+            if oc.is_orthostatic_hypotension:
+                flagged_count += 1
+            values_by_posture.setdefault(posture, []).append((systolic, diastolic))
+            readings.append(
+                HeartVitalsHistoryEntry(
+                    timestamp=ts.isoformat(),
+                    posture=posture,
+                    systolic=systolic,
+                    diastolic=diastolic,
+                    pulse=pulse,
+                    orthostatic_check=oc,
+                    single_reading_category=classify_bp_category(systolic, diastolic),
+                )
+            )
+
+    rolling_avg_category_by_posture: dict[str, Optional[BPCategory]] = {}
+    rolling_avg_systolic_by_posture: dict[str, Optional[float]] = {}
+    rolling_avg_diastolic_by_posture: dict[str, Optional[float]] = {}
+    for posture, pairs in values_by_posture.items():
+        if not pairs:
+            rolling_avg_category_by_posture[posture] = None
+            rolling_avg_systolic_by_posture[posture] = None
+            rolling_avg_diastolic_by_posture[posture] = None
+            continue
+        mean_systolic = sum(s for s, _ in pairs) / len(pairs)
+        mean_diastolic = sum(d for _, d in pairs) / len(pairs)
+        rolling_avg_systolic_by_posture[posture] = round(mean_systolic, 1)
+        rolling_avg_diastolic_by_posture[posture] = round(mean_diastolic, 1)
+        rolling_avg_category_by_posture[posture] = classify_bp_category(mean_systolic, mean_diastolic)
+
+    # Each orthostatic pair produces two flagged entries (the sitting side
+    # and the standing side both compute the same check) - halve the raw
+    # count so "how many times was this flagged" reflects distinct events,
+    # not double-counted readings.
+    return HeartVitalsHistoryResponse(
+        days=days,
+        readings=readings,
+        orthostatic_hypotension_flagged_count=flagged_count // 2,
+        rolling_avg_category_by_posture=rolling_avg_category_by_posture,
+        rolling_avg_systolic_by_posture=rolling_avg_systolic_by_posture,
+        rolling_avg_diastolic_by_posture=rolling_avg_diastolic_by_posture,
+    )
+
+
+class DeletedReading(BaseModel):
+    timestamp: str
+    posture: str
+    systolic: float
+    diastolic: float
+    pulse: float
+
+
+class DeleteHeartVitalsResponse(BaseModel):
+    success: bool
+    deleted: list[DeletedReading]
+    message: str
+
+
+def _find_most_recent_heart_vitals(posture: Optional[str] = None) -> Optional[dict]:
+    """Most recent blood-pressure reading, optionally of one posture."""
+    rows = db.select_rows(
+        BP_MEASUREMENT,
+        ["posture", "systolic", "diastolic", "pulse"],
+        tags={"posture": posture} if posture else None,
+        descending=True,
+        limit=1,
+    )
+    return rows[0] if rows else None
+
+
+def _delete_heart_vitals_point(time_ns: int, posture: str) -> None:
+    """Time + posture identify one reading: one posture can't log two
+    readings at the same instant."""
+    db.delete_point(BP_MEASUREMENT, time_ns, {"posture": posture})
+
+
+@app.delete("/heart-vitals/last", response_model=DeleteHeartVitalsResponse)
+def delete_last_heart_vitals(
+    posture: Literal["sitting", "standing"] = Query(..., description="Which posture's most recent reading to delete"),
+):
+    """Deletes the single most recent reading of the given posture - for
+    correcting a mistyped or misheard number ("remove last sitting
+    reading"), not for general data cleanup."""
+    found = _find_most_recent_heart_vitals(posture)
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"No {posture} readings found to delete.")
+
+    _delete_heart_vitals_point(found["time_ns"], found["posture"])
+    ts = datetime.fromtimestamp(found["time_ns"] / 1_000_000_000, tz=timezone.utc)
+
+    return DeleteHeartVitalsResponse(
+        success=True,
+        deleted=[
+            DeletedReading(
+                timestamp=ts.isoformat(),
+                posture=found["posture"],
+                systolic=found["systolic"],
+                diastolic=found["diastolic"],
+                pulse=found["pulse"],
+            )
+        ],
+        message=f"Removed {posture} reading: {found['systolic']:.0f} over {found['diastolic']:.0f}, pulse {found['pulse']:.0f}.",
+    )
+
+
+@app.delete("/heart-vitals/last-pair", response_model=DeleteHeartVitalsResponse)
+def delete_last_heart_vitals_pair():
+    """Deletes the most recent sitting reading AND the most recent standing
+    reading together - for correcting an entire mis-logged session ("remove
+    last pair of readings") rather than deleting each posture one at a
+    time. Deletes whichever of the two exist (e.g. if only a sitting
+    reading was logged so far, deletes just that one)."""
+    sitting = _find_most_recent_heart_vitals("sitting")
+    standing = _find_most_recent_heart_vitals("standing")
+
+    if sitting is None and standing is None:
+        raise HTTPException(status_code=404, detail="No readings found to delete.")
+
+    deleted = []
+    for found in (sitting, standing):
+        if found is None:
+            continue
+        _delete_heart_vitals_point(found["time_ns"], found["posture"])
+        ts = datetime.fromtimestamp(found["time_ns"] / 1_000_000_000, tz=timezone.utc)
+        deleted.append(
+            DeletedReading(
+                timestamp=ts.isoformat(),
+                posture=found["posture"],
+                systolic=found["systolic"],
+                diastolic=found["diastolic"],
+                pulse=found["pulse"],
+            )
+        )
+
+    parts = [f"{d.posture} {d.systolic:.0f} over {d.diastolic:.0f}, pulse {d.pulse:.0f}" for d in deleted]
+    return DeleteHeartVitalsResponse(
+        success=True,
+        deleted=deleted,
+        message="Removed " + " and ".join(parts) + ".",
+    )
+
+
+def _fetch_rr_series(activity_id: Optional[int]) -> tuple[str, list[float]]:
+    """Shared by /health-sample-entropy, /health-dfa-alpha1 and morning HRV:
+    the R-R intervals (seconds, in order) that rr_extractor.py wrote for an
+    activity. Those only exist when the activity was recorded with an ECG
+    chest strap such as the Garmin HRM-200, not a wrist sensor. Defaults to
+    the most recent activity with R-R data."""
+    if activity_id is None:
+        latest = db.latest_tag_value(RR_MEASUREMENT, "RRInterval", "ActivityID")
+        if latest is None:
+            raise HTTPException(status_code=404, detail=f"No {RR_MEASUREMENT} data found for any activity.")
+        activity_id = int(latest)
+    points = db.series(RR_MEASUREMENT, "RRInterval", tag=("ActivityID", str(activity_id)))
+    if not points:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No {RR_MEASUREMENT} data found for activity_id={activity_id} - "
+            "this activity may not have been recorded with a chest-strap heart rate monitor (R-R interval "
+            "data only exists for ECG-based straps like the Garmin HRM-200, not wrist-only sensors).",
+        )
+    return str(activity_id), [float(v) for _, v in points]
+
+
+def _lookup_activity_selector(activity_id: str) -> Optional[str]:
+    """garmin-grafana tags each ActivityGPS point with a readable
+    ActivitySelector (e.g. "20260713T003933UTC-walking"), which its Grafana
+    activity picker is built from. Reported alongside the numeric
+    activity_id so a caller can tag its own writes with the same value."""
+    try:
+        values = db.distinct_tag_values(["ActivityGPS"], "ActivitySelector", tags={"ActivityID": str(activity_id)})
+    except db.DatabaseError:
+        return None
+    return values[0] if values else None
+
+
+# R-R artifact correction. Missed or extra beats and
+# ectopics push DFA alpha1 and SampEn a long way even at ~1% prevalence, and
+# neither endpoint filtered them before. Correction happens at READ time so
+# the raw HRV_RR_Intervals stay untouched and the method can change later.
+# Method: compare each beat with the median of the surrounding 30 beats
+# (15 each side, the beat itself excluded); a beat more than 10% away is
+# replaced by that local median. Window/threshold follow De Maeseneer et al.
+# (bioRxiv, Feb 2026), who used a 30-beat window, +/-10%, max 10 corrections
+# in a row. Replacement keeps the beat count, so windows stay aligned.
+RR_ARTIFACT_WINDOW_BEATS = 30
+RR_ARTIFACT_THRESHOLD = 0.10
+RR_ARTIFACT_MAX_RUN = 10  # longer runs are bad signal, not isolated artifacts
+
+
+def correct_rr_artifacts(rr: list[float]) -> tuple[list[float], list[bool], int]:
+    """Returns (corrected series, per-beat corrected flags, longest run of
+    consecutive corrections). The median is taken over the ORIGINAL values,
+    so one corrected beat never shifts the median used for its neighbours."""
+    n = len(rr)
+    half = RR_ARTIFACT_WINDOW_BEATS // 2
+    corrected = list(rr)
+    flags = [False] * n
+    longest_run = run = 0
+    for i in range(n):
+        neighbours = rr[max(0, i - half):i] + rr[i + 1:min(n, i + half + 1)]
+        if not neighbours:
+            continue
+        med = statistics.median(neighbours)
+        if med > 0 and abs(rr[i] - med) / med > RR_ARTIFACT_THRESHOLD:
+            corrected[i] = med
+            flags[i] = True
+            run += 1
+            longest_run = max(longest_run, run)
+        else:
+            run = 0
+    return corrected, flags, longest_run
+
+
+def _chebyshev_distance(a: list[float], b: list[float]) -> float:
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def compute_sample_entropy(rr: list[float], m: int, r: float) -> Optional[float]:
+    """Richman & Moorman 2000. Template vectors of length m (Chebyshev
+    distance, self-matches excluded - i != j - this is what distinguishes
+    SampEn from Approximate Entropy, which includes self-matches and is
+    biased upward as a result). B = matching pairs of length-m templates,
+    A = matching pairs of length-(m+1) templates. SampEn = -ln(A/B).
+    Formula checked against several independent sources."""
+    n = len(rr)
+    templates_m = [rr[i:i + m] for i in range(n - m + 1)]
+    templates_m1 = [rr[i:i + m + 1] for i in range(n - m)]
+
+    b_count = 0
+    for i in range(len(templates_m)):
+        for j in range(len(templates_m)):
+            if i == j:
+                continue
+            if _chebyshev_distance(templates_m[i], templates_m[j]) < r:
+                b_count += 1
+
+    a_count = 0
+    for i in range(len(templates_m1)):
+        for j in range(len(templates_m1)):
+            if i == j:
+                continue
+            if _chebyshev_distance(templates_m1[i], templates_m1[j]) < r:
+                a_count += 1
+
+    if b_count == 0 or a_count == 0:
+        return None  # undefined - no matches found at this tolerance
+    return -math.log(a_count / b_count)
+
+
+SAMPLE_ENTROPY_M = 2  # standard embedding dimension for HRV analysis
+SAMPLE_ENTROPY_R_FACTOR = 0.2  # standard tolerance factor (0.2 x SD of the R-R series)
+SAMPLE_ENTROPY_MIN_POINTS = 100  # below this, template-matching counts are too unstable to trust
+
+
+class SampleEntropyResponse(BaseModel):
+    activity_id: str
+    activity_selector: Optional[str] = None
+    point_count: int
+    pct_beats_corrected: float
+    sample_entropy: Optional[float]
+    m: int
+    r: float
+    interpretation: str
+
+
+@app.get("/health-sample-entropy", response_model=SampleEntropyResponse)
+def get_health_sample_entropy(
+    activity_id: Optional[int] = Query(
+        None, description="Specific Garmin Activity ID - defaults to the most recent activity with R-R interval data"
+    ),
+):
+    """Sample Entropy of the R-R interval series for a recorded activity -
+    measures how UNPREDICTABLE the beat-to-beat timing pattern is, a
+    genuinely different question from HRV magnitude (how MUCH variation
+    exists). Requires real R-R interval data (see garmin-rr-extractor -
+    only available for chest-strap-recorded activities like the Garmin
+    HRM-200, not wrist-only sensors). 422s below SAMPLE_ENTROPY_MIN_POINTS
+    - too few points make the template-match counts statistically
+    unreliable. Computed on the artifact-corrected series (see
+    correct_rr_artifacts); pct_beats_corrected reports how much was fixed.
+    Window: the whole activity, one value; no baseline comparison."""
+    resolved_id, rr = _fetch_rr_series(activity_id)
+    if len(rr) < SAMPLE_ENTROPY_MIN_POINTS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only {len(rr)} R-R interval(s) found for activity_id={resolved_id} - need at least "
+            f"{SAMPLE_ENTROPY_MIN_POINTS} for a statistically meaningful Sample Entropy calculation.",
+        )
+
+    rr, flags, _ = correct_rr_artifacts(rr)
+    pct_corrected = round(100 * sum(flags) / len(flags), 2)
+    sd = statistics.stdev(rr)
+    r_tolerance = SAMPLE_ENTROPY_R_FACTOR * sd
+    sampen = compute_sample_entropy(rr, SAMPLE_ENTROPY_M, r_tolerance)
+
+    if sampen is None:
+        interpretation = (
+            "No matching templates found at this tolerance - the R-R series may be too short, too regular, "
+            "or too noisy for a meaningful Sample Entropy estimate."
+        )
+    elif sampen < 0.5:
+        interpretation = f"Low entropy ({sampen:.3f}) - a relatively regular, predictable beat-to-beat pattern."
+    elif sampen < 1.5:
+        interpretation = f"Moderate entropy ({sampen:.3f}) - a typical mix of regularity and variability."
+    else:
+        interpretation = f"High entropy ({sampen:.3f}) - a relatively unpredictable, complex beat-to-beat pattern."
+
+    return SampleEntropyResponse(
+        activity_id=resolved_id,
+        activity_selector=_lookup_activity_selector(resolved_id),
+        point_count=len(rr),
+        pct_beats_corrected=pct_corrected,
+        sample_entropy=round(sampen, 4) if sampen is not None else None,
+        m=SAMPLE_ENTROPY_M,
+        r=round(r_tolerance, 4),
+        interpretation=interpretation,
+    )
+
+
+DFA_ALPHA1_MIN_BOX = 4  # beats - alpha1's short-term box-size range (NOT generic DFA's wider range)
+DFA_ALPHA1_MAX_BOX = 16  # beats
+DFA_ALPHA1_MIN_POINTS = 200  # whole-activity minimum: enough points for several box sizes across 4-16 beats
+
+# Rolling-window alpha1. A single whole-activity alpha1
+# averages over every intensity in the session, so it is not a threshold
+# marker. The established method (Rogers & Gronwald et al. 2021) computes
+# alpha1 over 2-minute windows; De Maeseneer et al. (bioRxiv, Feb 2026)
+# found shorter windows unreliable at LOW intensity (30 s ICC 0.02, 1 min
+# 0.37), which is where easy walks sit, so 2 minutes is used throughout.
+# Windows are stepped every 30 s and need their own beat minimum: 2 minutes
+# at a walking HR is ~160-240 beats, under the whole-activity 200.
+DFA_WINDOW_SECONDS = 120
+DFA_WINDOW_STEP_SECONDS = 30
+DFA_WINDOW_MIN_BEATS = 100  # 4-16 beat boxes need >= 64 beats; 100 keeps the slope stable
+DFA_WINDOW_MAX_PCT_CORRECTED = 5.0  # windows with more corrected beats than this are skipped
+# ~0.75 is the commonly cited VT1 (aerobic threshold) marker. At group level
+# alpha1 tracks the ventilatory threshold, but individual agreement is
+# weaker (Physiology International 2026), so treat a crossing as a personal
+# starting estimate to confirm over several sessions, not a fixed line.
+DFA_ALPHA1_VT1_MARKER = 0.75
+# A single 2-minute window can dip below 0.75 on noise (seen on the
+# 2026-07-13 walk: one window at 0.67 between 0.86 and 0.97). A crossing
+# counts only when this many CONSECUTIVE valid windows are all below the
+# marker - with 30 s steps, 3 windows span 3 minutes of data.
+DFA_VT1_MIN_CONSECUTIVE_WINDOWS = 3
+
+
+def compute_dfa_alpha1(rr: list[float]) -> tuple[Optional[float], list[int]]:
+    """DFA short-term scaling exponent over box sizes 4-16 beats. Returns
+    (alpha1 or None, box sizes actually used). Formula checked against
+    several independent sources (Peng et al. 1995)."""
+    mean_rr = statistics.mean(rr)
+    profile = []
+    cumulative = 0.0
+    for v in rr:
+        cumulative += v - mean_rr
+        profile.append(cumulative)
+
+    box_sizes = [n for n in range(DFA_ALPHA1_MIN_BOX, DFA_ALPHA1_MAX_BOX + 1) if len(profile) // n >= 4]
+    log_n: list[float] = []
+    log_f: list[float] = []
+    for n in box_sizes:
+        num_segments = len(profile) // n
+        squared_residuals: list[float] = []
+        xs = list(range(n))
+        mean_x = statistics.mean(xs)
+        denom_x = sum((x - mean_x) ** 2 for x in xs)
+        if denom_x == 0:
+            continue
+        for seg_idx in range(num_segments):
+            segment = profile[seg_idx * n:(seg_idx + 1) * n]
+            mean_y = statistics.mean(segment)
+            slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, segment)) / denom_x
+            intercept = mean_y - slope * mean_x
+            for x, y in zip(xs, segment):
+                squared_residuals.append((y - (slope * x + intercept)) ** 2)
+        if not squared_residuals:
+            continue
+        f_n = math.sqrt(sum(squared_residuals) / len(squared_residuals))
+        if f_n > 0:
+            log_n.append(math.log(n))
+            log_f.append(math.log(f_n))
+
+    if len(log_n) < 2:
+        return None, []
+    mean_log_n = statistics.mean(log_n)
+    mean_log_f = statistics.mean(log_f)
+    denom = sum((x - mean_log_n) ** 2 for x in log_n)
+    if denom == 0:
+        return None, box_sizes
+    alpha1 = sum((x - mean_log_n) * (y - mean_log_f) for x, y in zip(log_n, log_f)) / denom
+    return alpha1, box_sizes
+
+
+class DFAWindow(BaseModel):
+    start_seconds: float  # offset from the first beat of the activity
+    end_seconds: float
+    beats: int
+    mean_hr: float
+    pct_beats_corrected: float
+    dfa_alpha1: Optional[float]
+    skipped_reason: Optional[str] = None
+
+
+class DFAAlpha1Response(BaseModel):
+    activity_id: str
+    activity_selector: Optional[str] = None
+    point_count: int
+    pct_beats_corrected: float
+    longest_correction_run: int
+    dfa_alpha1: Optional[float]  # whole activity, artifact-corrected
+    dfa_alpha1_uncorrected: Optional[float]
+    box_sizes_used: list[int]
+    window_seconds: int
+    windows: list[DFAWindow]
+    valid_window_count: int
+    vt1_marker: float
+    vt1_marker_reached: bool
+    hr_at_first_vt1_crossing: Optional[float]  # mean HR of the first qualifying run of windows
+    lowest_window_alpha1: Optional[float]
+    lowest_window_hr: Optional[float]
+    interpretation: str
+
+
+def _rolling_dfa_windows(rr: list[float], flags: list[bool]) -> list[DFAWindow]:
+    times = []
+    t = 0.0
+    for v in rr:
+        times.append(t)  # start time of each beat
+        t += v
+    total = t
+    windows: list[DFAWindow] = []
+    start = 0.0
+    lo = 0
+    while start + DFA_WINDOW_SECONDS <= total + 1e-9:
+        end = start + DFA_WINDOW_SECONDS
+        while lo < len(times) and times[lo] < start:
+            lo += 1
+        hi = lo
+        while hi < len(times) and times[hi] < end:
+            hi += 1
+        seg, seg_flags = rr[lo:hi], flags[lo:hi]
+        beats = len(seg)
+        if beats == 0:
+            start += DFA_WINDOW_STEP_SECONDS
+            continue
+        pct = round(100 * sum(seg_flags) / beats, 2)
+        mean_hr = round(60 / statistics.mean(seg), 1)
+        alpha1: Optional[float] = None
+        reason: Optional[str] = None
+        run = longest = 0
+        for flagged in seg_flags:
+            run = run + 1 if flagged else 0
+            longest = max(longest, run)
+        if beats < DFA_WINDOW_MIN_BEATS:
+            reason = f"only {beats} beats (< {DFA_WINDOW_MIN_BEATS})"
+        elif longest > RR_ARTIFACT_MAX_RUN:
+            reason = f"{longest} corrected beats in a row (> {RR_ARTIFACT_MAX_RUN}) - signal loss, not artifacts"
+        elif pct > DFA_WINDOW_MAX_PCT_CORRECTED:
+            reason = f"{pct}% beats corrected (> {DFA_WINDOW_MAX_PCT_CORRECTED}%)"
+        else:
+            a, _ = compute_dfa_alpha1(seg)
+            alpha1 = round(a, 4) if a is not None else None
+            if alpha1 is None:
+                reason = "not enough valid box sizes"
+        windows.append(DFAWindow(
+            start_seconds=round(start, 1), end_seconds=round(end, 1), beats=beats, mean_hr=mean_hr,
+            pct_beats_corrected=pct, dfa_alpha1=alpha1, skipped_reason=reason,
+        ))
+        start += DFA_WINDOW_STEP_SECONDS
+    return windows
+
+
+@app.get("/health-dfa-alpha1", response_model=DFAAlpha1Response)
+def get_health_dfa_alpha1(
+    activity_id: Optional[int] = Query(
+        None, description="Specific Garmin Activity ID - defaults to the most recent activity with R-R interval data"
+    ),
+):
+    """DFA alpha1 (short-term fractal scaling exponent, 4-16 beat boxes) of
+    one chest-strap-recorded activity's R-R intervals - a heart-rate-based
+    proxy for the aerobic threshold (~0.75 is the commonly cited VT1
+    marker). Different from Sample Entropy: this measures scaling
+    structure, not predictability.
+
+    Computed on the artifact-corrected series (see correct_rr_artifacts).
+    Returns BOTH a whole-activity value (dfa_alpha1, one number over the
+    whole session - not a threshold marker on its own) AND a rolling series
+    (`windows`: 2-minute windows stepped every 30 s, each with its mean HR;
+    windows with >5% corrected beats or too few beats are skipped with a
+    reason). vt1_marker_reached / hr_at_first_vt1_crossing need alpha1
+    below 0.75 in 3 consecutive windows (one dipping window is noise); the
+    HR is their mean - a personal starting estimate, not a validated
+    threshold. lowest_window_* report the single lowest window regardless. Requires R-R data from a chest
+    strap (e.g. HRM-200); 422s below 200 beats. No baseline comparison."""
+    resolved_id, raw_rr = _fetch_rr_series(activity_id)
+    if len(raw_rr) < DFA_ALPHA1_MIN_POINTS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only {len(raw_rr)} R-R interval(s) found for activity_id={resolved_id} - need at least "
+            f"{DFA_ALPHA1_MIN_POINTS} for a meaningful DFA alpha1 calculation across the 4-16 beat box range.",
+        )
+
+    rr, flags, longest_run = correct_rr_artifacts(raw_rr)
+    pct_corrected = round(100 * sum(flags) / len(flags), 2)
+    alpha1, box_sizes = compute_dfa_alpha1(rr)
+    alpha1_raw, _ = compute_dfa_alpha1(raw_rr)
+    windows = _rolling_dfa_windows(rr, flags)
+    valid = [w for w in windows if w.dfa_alpha1 is not None]
+    crossing_run: list[DFAWindow] = []
+    run: list[DFAWindow] = []
+    for w in windows:  # consecutive in time; a skipped window breaks the run
+        if w.dfa_alpha1 is not None and w.dfa_alpha1 < DFA_ALPHA1_VT1_MARKER:
+            run.append(w)
+            if len(run) >= DFA_VT1_MIN_CONSECUTIVE_WINDOWS:
+                crossing_run = run[:DFA_VT1_MIN_CONSECUTIVE_WINDOWS]
+                break
+        else:
+            run = []
+    crossing_hr = round(statistics.mean(w.mean_hr for w in crossing_run), 1) if crossing_run else None
+    lowest = min(valid, key=lambda w: w.dfa_alpha1) if valid else None  # type: ignore[arg-type,return-value]
+
+    if alpha1 is None:
+        interpretation = "Not enough valid box sizes to compute a scaling exponent."
+    else:
+        if alpha1 >= 1.0:
+            interpretation = f"Whole-activity alpha1={alpha1:.3f} - low-intensity range, well below the aerobic threshold."
+        elif alpha1 >= DFA_ALPHA1_VT1_MARKER:
+            interpretation = f"Whole-activity alpha1={alpha1:.3f} - approaching the aerobic threshold range."
+        else:
+            interpretation = f"Whole-activity alpha1={alpha1:.3f} - at or above the aerobic threshold intensity range."
+        if not valid:
+            interpretation += " No valid 2-minute windows, so no threshold estimate."
+        elif not crossing_run:
+            assert lowest is not None
+            interpretation += (
+                f" alpha1 did not stay below {DFA_ALPHA1_VT1_MARKER} for {DFA_VT1_MIN_CONSECUTIVE_WINDOWS} "
+                f"consecutive windows in {len(valid)} valid 2-minute windows (lowest single window "
+                f"{lowest.dfa_alpha1} at {lowest.mean_hr} bpm), so this session stayed below the aerobic "
+                "threshold marker."
+            )
+        else:
+            interpretation += (
+                f" alpha1 first stayed below {DFA_ALPHA1_VT1_MARKER} for {DFA_VT1_MIN_CONSECUTIVE_WINDOWS} "
+                f"consecutive windows at ~{crossing_hr} bpm (from {crossing_run[0].start_seconds / 60:.1f} min) "
+                "- a personal starting estimate, to be confirmed across sessions."
+            )
+    if pct_corrected > 0:
+        interpretation += f" {pct_corrected}% of beats were artifact-corrected."
+    if longest_run > RR_ARTIFACT_MAX_RUN:
+        interpretation += (
+            f" Caution: {longest_run} consecutive beats needed correction somewhere in this activity - "
+            "likely a stretch of lost strap contact; the whole-activity value includes it."
+        )
+
+    return DFAAlpha1Response(
+        activity_id=resolved_id,
+        activity_selector=_lookup_activity_selector(resolved_id),
+        point_count=len(rr),
+        pct_beats_corrected=pct_corrected,
+        longest_correction_run=longest_run,
+        dfa_alpha1=round(alpha1, 4) if alpha1 is not None else None,
+        dfa_alpha1_uncorrected=round(alpha1_raw, 4) if alpha1_raw is not None else None,
+        box_sizes_used=box_sizes,
+        window_seconds=DFA_WINDOW_SECONDS,
+        windows=windows,
+        valid_window_count=len(valid),
+        vt1_marker=DFA_ALPHA1_VT1_MARKER,
+        vt1_marker_reached=bool(crossing_run),
+        hr_at_first_vt1_crossing=crossing_hr,
+        lowest_window_alpha1=lowest.dfa_alpha1 if lowest else None,
+        lowest_window_hr=lowest.mean_hr if lowest else None,
+        interpretation=interpretation,
+    )
 
 
 @app.get("/health")

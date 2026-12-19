@@ -34,7 +34,7 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-trend` | Last N days vs the N days before, judged against SWC (VO2 max uses a 28-day window) |
 | `GET /health-outliers` | Unusual individual days within a window |
 | `GET /health-correlation` | Pearson correlation between two metrics, optionally testing day lags (e.g. stress today vs sleep in 3 days) |
-| `GET /health-readiness` | Composite of resting HR, overnight HRV and sleep score, each as a z-score against your previous 30 days |
+| `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days. HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones |
 | `GET /health-baseline-deviation` | Whether resting HR has stayed 1.5+ SD above your own baseline for 2+ days in a row, with respiration, steps and sleep score as context. The baseline ends two weeks before the tested days so a slow shift can't hide in it |
 | `GET /health-drift` | Slow, multi-signal change: the last 7 days vs the 60 before, across resting HR, HRV, sleep score, steps and respiration |
 | `GET /health-weekend-pattern` | Weekday vs weekend difference for a metric |
@@ -48,6 +48,12 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-data-summary` | Markdown document: daily table, trend and outlier summary, methodology notes |
 | `GET /health-data-summary-pdf` | The same as a PDF (needs `GOTENBERG_URL`) |
 | `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement |
+| `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: systolic drop of 20+ mmHg or pulse rise of 30+ bpm on standing (Freeman et al. 2011) |
+| `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |
+| `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair |
+| `GET /health-morning-hrv` | lnRMSSD from short seated chest-strap recordings each morning, with the 7-day mean and CV once there are 3+ readings that week (Plews et al. 2014). Needs the R-R extractor |
+| `GET /health-sample-entropy` | Sample Entropy (Richman & Moorman 2000) of an activity's artifact-corrected R-R intervals. Needs the R-R extractor |
+| `GET /health-dfa-alpha1` | DFA alpha1 over the whole activity and in rolling 2-minute windows, with the first sustained crossing of 0.75 as a personal aerobic-threshold estimate. Needs the R-R extractor |
 | `GET /health-metrics/available` | Every metric name and its source measurement |
 
 ## Known limits
@@ -61,6 +67,13 @@ Full request and response schemas are in the live OpenAPI docs at
   for 60-90 seconds before stopping a recording gives a full window.
 - **Body Battery** has only moderate independent validation, so its rates are
   treated as directional.
+- **Chest-strap analysis** needs R-R intervals, which only an ECG chest strap
+  (such as the Garmin HRM-200) records, and the optional R-R extractor to
+  fetch them. DFA alpha1 thresholds come from studies of trained athletes;
+  treat the crossing heart rate as a personal estimate, not a lab result.
+- **Blood pressure** categories use the AHA/ACC thresholds. A single home
+  reading is informational; use the mean over several days, from a
+  validated cuff.
 - **Database support.** InfluxDB 1.x (garmin-grafana's default) and
   garmin-grafana's PostgreSQL backend, with identical results. InfluxDB 3 is
   not supported: its open-source edition only answers queries over the last

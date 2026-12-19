@@ -1,5 +1,5 @@
-"""The extension hooks: extra metrics with a tag filter or a ratio, and
-the readiness HRV override."""
+"""Extra metrics with a tag filter or a ratio, the built-in blood-pressure
+metrics, and readiness choosing between wrist and chest-strap HRV."""
 
 from conftest import load_api_module
 
@@ -44,9 +44,16 @@ def _patch_readiness_inputs(monkeypatch):
     monkeypatch.setattr(api, "query_daily", fake_query)
 
 
-def test_readiness_without_override_reports_wrist(monkeypatch):
+def _morning(date, ln_rmssd):
+    return api.MorningHrvReading(
+        date=date, activity_id="1", start_local=f"{date} 07:00", duration_seconds=240, analysed_seconds=180,
+        mean_hr=60, pct_beats_corrected=0.0, rmssd_ms=round(2.718281828 ** ln_rmssd, 2), ln_rmssd=ln_rmssd,
+    )
+
+
+def test_readiness_without_chest_strap_reports_wrist(monkeypatch):
     _patch_readiness_inputs(monkeypatch)
-    monkeypatch.setattr(api, "READINESS_HRV_OVERRIDE", None)
+    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: [])
     r = api.get_health_readiness()
     assert r.hrv_source == "wrist_overnight"
     assert r.hrv_value == 44 and r.wrist_hrv_value == 44
@@ -54,17 +61,25 @@ def test_readiness_without_override_reports_wrist(monkeypatch):
     assert r.hrv_weight == api.READINESS_WEIGHT_HRV_WRIST
 
 
-def test_readiness_override_replaces_hrv(monkeypatch):
+def test_readiness_uses_chest_strap_with_enough_baseline(monkeypatch):
     _patch_readiness_inputs(monkeypatch)
-    seen = []
-
-    def override(latest_date):
-        seen.append(latest_date)
-        return {"value": 61.0, "z_score": 2.0, "baseline_point_count": 3, "source": "chest_strap_morning", "weight": 1.0}
-
-    monkeypatch.setattr(api, "READINESS_HRV_OVERRIDE", override)
+    baseline = [_morning(f"2026-11-2{i}", 4.0 + i * 0.01) for i in range(5)]
+    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: baseline + [_morning("2026-12-06", 4.2)])
     r = api.get_health_readiness()
-    assert seen == ["2026-12-06"]
-    assert (r.hrv_source, r.hrv_value, r.hrv_z_score, r.hrv_weight) == ("chest_strap_morning", 61.0, 2.0, 1.0)
-    assert r.wrist_hrv_value == 44
-    assert r.baseline_point_count == 3
+    assert (r.hrv_source, r.hrv_weight) == ("chest_strap_morning", api.READINESS_WEIGHT_HRV_CHEST)
+    assert r.hrv_z_score > 2 and r.wrist_hrv_value == 44
+    assert r.baseline_point_count == 5
+
+
+def test_readiness_keeps_wrist_when_chest_baseline_is_short(monkeypatch):
+    _patch_readiness_inputs(monkeypatch)
+    short = [_morning(f"2026-11-2{i}", 4.0) for i in range(4)] + [_morning("2026-12-06", 4.2)]
+    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: short)
+    assert api.get_health_readiness().hrv_source == "wrist_overnight"
+
+
+def test_blood_pressure_metrics_are_built_in():
+    assert api.METRIC_QUERIES["bp_systolic_standing"] == {
+        "measurement": "HeartVitalsManual", "field": "systolic", "tags": {"posture": "standing"}
+    }
+    assert api.MEASUREMENT_BY_METRIC["bp_pulse_sitting"] == "HeartVitalsManual"

@@ -8,10 +8,12 @@ garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and cha
 
 ## What you get
 
-- **18 read-only analysis endpoints**: trends, outliers, correlations (with day lags), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **22 read-only analysis endpoints**: trends, outliers, correlations (with day lags), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **Home blood-pressure logging** with AHA/ACC categories and a sit-then-stand orthostatic check. Logged readings become metrics like any other (`bp_systolic_sitting`, ...).
+- **Chest-strap HRV**, if you record with an ECG strap such as the Garmin HRM-200: morning lnRMSSD (which then feeds readiness), Sample Entropy and DFA alpha1 from beat-to-beat R-R intervals. An optional extractor fetches those, since garmin-grafana doesn't store them.
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.
 - **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts.
-- **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write endpoint.
+- **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write or delete endpoints.
 - **Typed JSON** with data-quality flags (`is_stale`, `is_sparse`, `gap_days`) so an assistant doesn't report thin data with false confidence.
 
 ## Requirements
@@ -38,6 +40,19 @@ garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and cha
 
    Interactive docs are at `http://localhost:8011/docs`.
 
+### Chest-strap HRV (optional)
+
+garmin-grafana stores each activity's smoothed heart rate, not the beat-to-beat R-R intervals a chest strap records. The R-R extractor fills that gap: every 30 minutes it downloads new activities' original FIT files with garmin-grafana's own Garmin Connect tokens and stores their R-R intervals in `HRV_RR_Intervals`.
+
+1. Set `GARMIN_TOKENS_PATH` in `.env` to garmin-grafana's token folder (the one mounted at `/home/appuser/.garminconnect` in its compose file).
+2. Start it:
+
+   ```bash
+   docker compose --profile chest-strap up -d --build rr-extractor
+   ```
+
+It mounts the tokens read-only and never refreshes them, so it can't interfere with garmin-grafana's login: when the token is about to expire it waits for garmin-grafana to refresh it. Each activity is downloaded once; wrist-only recordings are noted in `HRV_RR_Checked` and skipped after that. For a morning HRV reading, record a 3-5 minute seated activity with the strap soon after waking, about three mornings a week.
+
 ### Configuration
 
 | Variable | Default | Purpose |
@@ -52,8 +67,11 @@ garmin-grafana already stores your Garmin data in InfluxDB or PostgreSQL and cha
 | `POSTGRES_SSLMODE` | `prefer` | libpq `sslmode` |
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
+| `GARMIN_TOKENS_PATH` | `../garmin-grafana/garminconnect-tokens` | R-R extractor: garmin-grafana's token folder (mounted read-only) |
+| `RR_EXTRACT_INTERVAL_MINUTES` | `30` | R-R extractor: how often to look for new activities; `0` = only on `POST /extract-rr/{id}` |
+| `RR_EXTRACT_LOOKBACK_DAYS` / `RR_EXTRACT_RETRY_HOURS` | `7` / `6` | R-R extractor: how far back to look, and when to retry a failed download |
 
-The `POSTGRES_*` names and defaults are the same as garmin-grafana's, so you can copy them across. The API only reads garmin-grafana's tables; the annotation endpoint creates and writes its own `HealthAnnotations` table (or measurement, on InfluxDB).
+The `POSTGRES_*` names and defaults are the same as garmin-grafana's, so you can copy them across. The API only reads garmin-grafana's tables. It writes its own: `HealthAnnotations` (annotations), `HeartVitalsManual` (blood pressure) and, from the extractor, `HRV_RR_Intervals` and `HRV_RR_Checked`. On PostgreSQL these use garmin-grafana's table layout, so its migration and dashboards treat them like any other.
 
 To show annotations in Grafana, add an annotation query to a dashboard. On InfluxDB: `SELECT text FROM HealthAnnotations WHERE $timeFilter`. On PostgreSQL: `SELECT time, text FROM "HealthAnnotations" WHERE $__timeFilter(time)`.
 
@@ -61,21 +79,21 @@ The API has no login of its own. The example compose file publishes it on `127.0
 
 ### Custom metrics
 
-If you write other measurements to the same database (a smart scale, a blood pressure cuff), you can make them queryable like the built-in metrics. Put a Python module on the API's path and name it in `HEALTH_API_EXTENSION`:
+If you write other measurements to the same database (a smart scale, say), you can make them queryable like the built-in metrics. Put a Python module on the API's path and name it in `HEALTH_API_EXTENSION`:
 
 ```python
 # my_metrics.py
 EXTRA_METRICS = {
     "weight_kg": {"measurement": "ScaleStats"},  # field name = metric name
-    "bp_systolic_sitting": {"measurement": "BloodPressure", "field": "systolic", "tags": {"posture": "sitting"}},
+    "left_arm_systolic": {"measurement": "BP", "field": "systolic", "tags": {"arm": "left"}},
     "fat_to_muscle": {"measurement": "ScaleStats", "ratio": ("fat_pct", "muscle_pct")},
 }
-EXTRA_CADENCE_DAYS = {"ScaleStats": None, "BloodPressure": None}  # None = irregular, no gap checks
-EXTRA_STALENESS_DAYS = {"ScaleStats": 14, "BloodPressure": 14}
+EXTRA_CADENCE_DAYS = {"ScaleStats": None, "BP": None}  # None = irregular, no gap checks
+EXTRA_STALENESS_DAYS = {"ScaleStats": 14, "BP": 14}
 EXTRA_SUMMARY_METRICS = ["weight_kg"]  # also shown in /health-summary
 ```
 
-A tag filter keeps only points with those tag values, and a ratio divides the two fields' daily means. For deeper changes, a wrapper module can import `api`, add its own routes to `api.app`, and set `api.READINESS_HRV_OVERRIDE` to supply HRV from a better source than the watch, such as a morning chest-strap reading.
+A tag filter keeps only points with those tag values, and a ratio divides the two fields' daily means. For deeper changes, a wrapper module can import `api` and add its own routes to `api.app`.
 
 ## Using it with an AI assistant (MCP)
 

@@ -3,9 +3,9 @@
 Pulls the OpenAPI spec live from the running API at startup (not baked in),
 so new endpoints there show up automatically on the next restart of this
 wrapper, with no code change here. GET-only by design (see route_maps):
-the API also has a POST endpoint for logging annotations, which is
-deliberately excluded so a chat session can query wellness data but never
-silently write to your database.
+the API's write endpoints (annotations, blood-pressure logging and
+deleting) are deliberately excluded, so a chat session can query wellness
+data but never silently write to or delete from your database.
 
 Transport: stdio by default (one process per MCP client session). Set
 MCP_TRANSPORT=http to serve Streamable HTTP on MCP_HOST:MCP_PORT instead.
