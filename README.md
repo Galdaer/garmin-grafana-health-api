@@ -170,6 +170,24 @@ The unit tests cover the statistics and the InfluxDB query building with stubbed
 
 To check the PostgreSQL backend against your own data, copy your InfluxDB into a scratch PostgreSQL database with garmin-grafana's `influxdb_to_postgres.py --verify`, run one API container per backend with the same `HEALTH_METRICS_TZ`, and compare every endpoint's JSON. Apart from `generated_at`, the only expected difference is annotation timestamps: PostgreSQL keeps microseconds where InfluxDB keeps nanoseconds.
 
+## Contributing
+
+Contributions are welcome, especially connectors for sources I don't use and so can't test. Stat Check is developed against garmin-grafana; everything else needs someone who owns the device or app. Some that would fit:
+
+- **Other wearables and rings**: Oura, Whoop, Fitbit, Polar, Coros, Withings, Apple Health (via an export or a sync app), Samsung Health, Google Health Connect.
+- **Nutrition**: daily intake from apps such as Cronometer, MyFitnessPal or Mealie, so food can be correlated with sleep and recovery.
+- **Other measurements**: smart scales, continuous glucose monitors, blood-pressure cuffs that sync on their own.
+
+How a connector fits in:
+
+- **Data already in your database** (another tool writes it): register it with the extension module (`HEALTH_API_EXTENSION`, see [Custom metrics](#custom-metrics)). No code in this repo needed, but a documented example is still a welcome pull request.
+- **Data fetched from an app or device**: [`api/rr_extractor.py`](api/rr_extractor.py) is the existing example. Write through `db.write_points` so both database backends work, use your own measurement (never garmin-grafana's), make re-runs safe so a repeated fetch doesn't duplicate data, and for daily values mark days you can't fully account for instead of writing a low number.
+- Add unit tests with the app's API stubbed, and say in the pull request which real account or device you checked it against.
+
+Bug reports with the endpoint, the query and what you expected are just as useful. Please leave out real health values you don't want public; the [demo data](#trying-it-without-a-garmin-account) can usually reproduce a problem.
+
+Because Stat Check is dual licensed, by submitting a contribution you agree it may be distributed under both the AGPL-3.0 and the commercial license.
+
 ## Related projects
 
 - [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) collects the data this API reads.
