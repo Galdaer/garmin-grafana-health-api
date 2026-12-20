@@ -2368,12 +2368,16 @@ def get_health_summary(
 class AnnotationRequest(BaseModel):
     text: str
     date: Optional[str] = None  # YYYY-MM-DD; defaults to now
+    # Last day (YYYY-MM-DD, inclusive) of a note that covers a period, such
+    # as a holiday or a course of medication. Needs `date`.
+    end_date: Optional[str] = None
 
 
 class AnnotationResponse(BaseModel):
     success: bool
     text: str
     timestamp: str
+    end_date: Optional[str] = None
 
 
 class AnnotationsListResponse(BaseModel):
@@ -2395,6 +2399,17 @@ def create_annotation(req: AnnotationRequest):
     if len(text) > 500:
         raise HTTPException(status_code=422, detail="Annotation text too long (max 500 chars).")
 
+    if req.end_date is not None:
+        if req.date is None:
+            raise HTTPException(status_code=422, detail="end_date needs a start date: give date as well.")
+        try:
+            start_day = datetime.strptime(req.date, "%Y-%m-%d").date()
+            end_day = datetime.strptime(req.end_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid date or end_date - expected YYYY-MM-DD.")
+        if end_day < start_day:
+            raise HTTPException(status_code=422, detail="end_date is before date.")
+
     if req.date is not None:
         try:
             # Anchor a date-only annotation at noon local time so it lands
@@ -2413,22 +2428,169 @@ def create_annotation(req: AnnotationRequest):
         # a second one would silently overwrite the first. A sub-second
         # offset keeps them distinct and still on that day.
         ts_ns += time.time_ns() % 1_000_000_000
-    db.write_annotation(ts_ns, text)
+    db.write_annotation(ts_ns, text, req.end_date)
 
-    return AnnotationResponse(success=True, text=text, timestamp=ts.isoformat())
+    return AnnotationResponse(success=True, text=text, timestamp=ts.isoformat(), end_date=req.end_date)
 
 
 @app.get("/annotations", response_model=AnnotationsListResponse)
 def list_annotations(
     days: int = Query(30, gt=0, le=730, description="How many days back to list annotations"),
 ):
-    """List intervention/context annotations logged in the last N days."""
+    """List intervention/context annotations logged in the last N days. A
+    note that covers a period has end_date, its last day (inclusive); pass
+    date and end_date to /health-period-comparison to see what changed."""
     annotations = [
-        {"timestamp": time_str, "date": time_str[:10], "text": text}
-        for time_str, text in db.list_annotations(timedelta(days=days))
+        {"timestamp": time_str, "date": time_str[:10], "text": text, "end_date": end_date}
+        for time_str, text, end_date in db.list_annotations(timedelta(days=days))
     ]
 
     return AnnotationsListResponse(days=days, annotations=annotations)
+
+
+# Period comparison: "did the holiday / the new medication / the training
+# block change anything?" Compares each metric during a period (usually one
+# from a note with an end_date) against the days just before it. Same test
+# as /health-trend: a difference counts only when it exceeds the Smallest
+# Worthwhile Change of the baseline days (0.5 * SD, in log space for HRV).
+PERIOD_DEFAULT_METRICS = ["sleepScore", "avgOvernightHrv", "restingHeartRate", "totalSteps"]
+PERIOD_MIN_DAYS = 4  # per side, to compute a mean and an SD at all
+PERIOD_CONFIDENT_DAYS = 10  # below this on either side, low_confidence
+
+
+class PeriodMetricComparison(BaseModel):
+    metric: str
+    period_day_count: int
+    baseline_day_count: int
+    period_mean: Optional[float] = None
+    baseline_mean: Optional[float] = None
+    percent_difference: Optional[float] = None
+    smallest_worthwhile_change: Optional[float] = None
+    direction: Literal["higher_during_period", "lower_during_period", "no_meaningful_difference", "not_enough_days"]
+    low_confidence: bool = False
+
+
+class PeriodComparisonResponse(BaseModel):
+    start_date: str
+    end_date: str
+    is_ongoing: bool
+    days_elapsed: int
+    baseline_start: str
+    baseline_end: str
+    min_days: int
+    metrics: list[PeriodMetricComparison]
+    annotations: list[dict]
+    note: Optional[str] = None
+
+
+def _compare_period(metric: str, period: list[float], baseline: list[float]) -> PeriodMetricComparison:
+    counts = {"metric": metric, "period_day_count": len(period), "baseline_day_count": len(baseline)}
+    if len(period) < PERIOD_MIN_DAYS or len(baseline) < PERIOD_MIN_DAYS:
+        return PeriodMetricComparison(**counts, direction="not_enough_days")
+    period_mean = statistics.mean(period)
+    baseline_mean = statistics.mean(baseline)
+    percent = round((period_mean - baseline_mean) / abs(baseline_mean) * 100, 2) if baseline_mean else 0.0
+    raw_sd = statistics.stdev(baseline)
+    if metric in LOG_TRANSFORM_METRICS and all(v > 0 for v in baseline):
+        band_pct = (math.exp(0.5 * statistics.stdev([math.log(v) for v in baseline])) - 1) * 100
+    else:
+        band_pct = (0.5 * raw_sd / abs(baseline_mean) * 100) if baseline_mean else STABLE_THRESHOLD_PCT_FALLBACK
+    if abs(percent) < band_pct:
+        direction: Literal[
+            "higher_during_period", "lower_during_period", "no_meaningful_difference", "not_enough_days"
+        ] = "no_meaningful_difference"
+    else:
+        direction = "higher_during_period" if percent > 0 else "lower_during_period"
+    return PeriodMetricComparison(
+        **counts,
+        period_mean=round(period_mean, 2),
+        baseline_mean=round(baseline_mean, 2),
+        percent_difference=percent,
+        smallest_worthwhile_change=round(0.5 * raw_sd, 4),
+        direction=direction,
+        low_confidence=min(len(period), len(baseline)) < PERIOD_CONFIDENT_DAYS,
+    )
+
+
+@app.get("/health-period-comparison", response_model=PeriodComparisonResponse)
+def get_health_period_comparison(
+    start_date: str = Query(..., description="First day of the period, YYYY-MM-DD (a note's date)"),
+    end_date: Optional[str] = Query(
+        None, description="Last day of the period, inclusive (a note's end_date); default and cap: today"
+    ),
+    baseline_days: int = Query(28, ge=7, le=180, description="Days just before start_date to compare against"),
+    metric: Optional[MetricName] = Query(
+        None, description="One metric; default: sleepScore, avgOvernightHrv, restingHeartRate, totalSteps"
+    ),
+):
+    """Window: start_date..end_date (default today). Baseline: the
+    `baseline_days` (default 28) days just before start_date. n:
+    `period_day_count` / `baseline_day_count` per metric.
+
+    Did something change during a period, such as a holiday, a new
+    medication or a training block? Take the dates from /annotations (a
+    note's date and end_date). A difference counts as real only when it
+    exceeds the Smallest Worthwhile Change of the baseline days. A period
+    still under way (end_date today or later) is compared on the days so
+    far and marked is_ongoing; today's step count is left out because the
+    day isn't over. Each side needs PERIOD_MIN_DAYS days; results are
+    low_confidence below PERIOD_CONFIDENT_DAYS. A difference in your own
+    data, not proof of what caused it."""
+    today = datetime.now(ZoneInfo(LOCAL_TZ)).date()
+    try:
+        start = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else today
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid start_date or end_date - expected YYYY-MM-DD.")
+    if end < start:
+        raise HTTPException(status_code=422, detail="end_date is before start_date.")
+    if start > today:
+        raise HTTPException(status_code=422, detail="start_date is in the future; there is nothing to compare yet.")
+    is_ongoing = end >= today
+    end = min(end, today)
+    baseline_start = start - timedelta(days=baseline_days)
+    baseline_end = start - timedelta(days=1)
+    span_days = (today - baseline_start).days + 1
+    if span_days > 730:
+        raise HTTPException(status_code=422, detail="The baseline starts more than 730 days ago.")
+
+    results = []
+    for m in [metric] if metric else PERIOD_DEFAULT_METRICS:
+        last_day = end - timedelta(days=1) if (m in PARTIAL_TODAY_METRICS and end == today) else end
+        by_date = {p.date: p.value for p in query_daily(m, MEASUREMENT_BY_METRIC[m], span_days)}
+        period = [v for d, v in by_date.items() if start.isoformat() <= d <= last_day.isoformat()]
+        baseline = [v for d, v in by_date.items() if baseline_start.isoformat() <= d <= baseline_end.isoformat()]
+        results.append(_compare_period(m, period, baseline))
+
+    notes = [
+        {"date": t[:10], "text": text, "end_date": note_end}
+        for t, text, note_end in db.list_annotations(timedelta(days=span_days))
+        if t[:10] <= end.isoformat() and (note_end or t[:10]) >= baseline_start.isoformat()
+    ]
+    note = None
+    if all(r.direction == "not_enough_days" for r in results):
+        note = (
+            f"Each side needs at least {PERIOD_MIN_DAYS} days with data. "
+            + ("The period is still under way; check again in a few days." if is_ongoing else "")
+        ).strip()
+    elif any(r.low_confidence for r in results if r.direction != "not_enough_days"):
+        note = (
+            f"Fewer than {PERIOD_CONFIDENT_DAYS} days on one side for some metrics: treat those as a hint, "
+            "not a finding."
+        )
+
+    return PeriodComparisonResponse(
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
+        is_ongoing=is_ongoing,
+        days_elapsed=(end - start).days + 1,
+        baseline_start=baseline_start.isoformat(),
+        baseline_end=baseline_end.isoformat(),
+        min_days=PERIOD_MIN_DAYS,
+        metrics=results,
+        annotations=notes,
+        note=note,
+    )
 
 
 # Broader metric set than SUMMARY_METRICS: the data summary is meant to be

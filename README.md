@@ -12,11 +12,11 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 ## What you get
 
-- **23 read-only analysis endpoints**: trends, outliers, correlations (with day lags), lifestyle-journal effects (does alcohol or caffeine change your next night?), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **24 read-only analysis endpoints**: trends, outliers, correlations (with day lags), lifestyle-journal effects (does alcohol or caffeine change your next night?), before-vs-during comparisons for a noted period (did the holiday change anything?), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
 - **Home blood-pressure logging** with AHA/ACC categories and a sit-then-stand orthostatic check. Logged readings become metrics like any other (`bp_systolic_sitting`, ...).
 - **Chest-strap HRV**, if you record with an ECG strap such as the Garmin HRM-200: morning lnRMSSD (which then feeds readiness), Sample Entropy and DFA alpha1 from beat-to-beat R-R intervals. An optional extractor fetches those, since garmin-grafana doesn't store them.
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.
-- **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts.
+- **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts. A note can cover a period (`end_date`), and `/health-period-comparison` then compares that period with the weeks before it.
 
   ![A Grafana chart of resting heart rate, overnight HRV and sleep score with a "Travel week (conference)" annotation](docs/images/grafana-annotation.png)
 - **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write or delete endpoints.

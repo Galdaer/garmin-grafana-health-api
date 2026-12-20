@@ -50,7 +50,8 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-was-active-recently` | Whether a recorded activity overlaps the last N minutes (useful for home-automation rules) |
 | `GET /health-data-summary` | Markdown document: daily table, trend and outlier summary, methodology notes |
 | `GET /health-data-summary-pdf` | The same as a PDF (needs `GOTENBERG_URL`) |
-| `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement |
+| `GET /health-period-comparison` | Sleep score, HRV, resting HR and steps during a period (a note's `date` to `end_date`, or still under way) vs the 28 days before it, each judged against the baseline's Smallest Worthwhile Change. Notes overlapping the window are returned with it |
+| `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement. Optional `end_date` (last day, inclusive) makes a note cover a period |
 | `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: systolic drop of 20+ mmHg or pulse rise of 30+ bpm on standing (Freeman et al. 2011) |
 | `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |
 | `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair |

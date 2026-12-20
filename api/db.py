@@ -201,8 +201,11 @@ class _InfluxBackend:
             return None
         return series[0]["tags"][tag]
 
-    def write_annotation(self, ts_ns, text):
-        line = f'{ANNOTATIONS_MEASUREMENT} text="{escape_influx_string_field(text)}" {ts_ns}'
+    def write_annotation(self, ts_ns, text, end_date=None):
+        fields = f'text="{escape_influx_string_field(text)}"'
+        if end_date:
+            fields += f',end_date="{escape_influx_string_field(end_date)}"'
+        line = f"{ANNOTATIONS_MEASUREMENT} {fields} {ts_ns}"
         try:
             resp = requests.post(
                 f"{INFLUXDB_URL}/write", params=_INFLUX_PARAMS, data=line, timeout=QUERY_TIMEOUT_SECONDS
@@ -213,11 +216,15 @@ class _InfluxBackend:
 
     def list_annotations(self, since):
         series = _influx_series(
-            f"SELECT text FROM {ANNOTATIONS_MEASUREMENT} WHERE time > now()-{_influx_duration(since)}"
+            f"SELECT text, end_date FROM {ANNOTATIONS_MEASUREMENT} WHERE time > now()-{_influx_duration(since)}"
         )
         if not series:
             return []
-        return [(t, text) for t, text in series[0]["values"]]
+        # By column name: notes logged before end_date existed have no such
+        # field, and a series where no point has it leaves the column out.
+        columns = series[0].get("columns") or ["time", "text"]
+        rows = [dict(zip(columns, values)) for values in series[0]["values"]]
+        return [(r["time"], r.get("text"), r.get("end_date")) for r in rows if r.get("text") is not None]
 
     def write_points(self, measurement, points):
         lines = []
@@ -414,23 +421,38 @@ class _PostgresBackend:
         rows = self._run(query, (since,))
         return rows[0][0] if rows else None
 
-    def write_annotation(self, ts_ns, text):
+    def write_annotation(self, ts_ns, text, end_date=None):
         sql = self.sql
         table = sql.Identifier(ANNOTATIONS_MEASUREMENT)
         # garmin-grafana creates its tables on first write; this one is ours.
         self._run(
-            sql.SQL("CREATE TABLE IF NOT EXISTS {} (time timestamptz NOT NULL, text text)").format(table),
+            sql.SQL("CREATE TABLE IF NOT EXISTS {} (time timestamptz NOT NULL, text text, end_date text)").format(table),
             action="write",
         )
+        # Tables made before end_date existed get the column now.
+        self._run(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS end_date text").format(table), action="write")
         ts = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ts_ns // 1000)
-        self._run(sql.SQL("INSERT INTO {} (time, text) VALUES (%s, %s)").format(table), (ts, text), action="write")
+        self._run(
+            sql.SQL("INSERT INTO {} (time, text, end_date) VALUES (%s, %s, %s)").format(table),
+            (ts, text, end_date),
+            action="write",
+        )
 
     def list_annotations(self, since):
         sql = self.sql
-        query = sql.SQL("SELECT time, text FROM {} WHERE time > now() - %s ORDER BY time").format(
-            sql.Identifier(ANNOTATIONS_MEASUREMENT)
+        # A table made before end_date existed has no such column, and a
+        # query naming it would read as "no notes at all" (see _run), so
+        # ask for it only when it's there.
+        has_end_date = bool(self._run(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = %s AND column_name = 'end_date'",
+            (ANNOTATIONS_MEASUREMENT,),
+        ))
+        end_col = sql.SQL("end_date") if has_end_date else sql.SQL("NULL")
+        query = sql.SQL("SELECT time, text, {} FROM {} WHERE time > now() - %s ORDER BY time").format(
+            end_col, sql.Identifier(ANNOTATIONS_MEASUREMENT)
         )
-        return [(format_time(t), text) for t, text in self._run(query, (since,))]
+        return [(format_time(t), text, end) for t, text, end in self._run(query, (since,))]
 
     def write_points(self, measurement, points):
         """garmin-grafana's own PostgreSQL layout, so a table created here
@@ -651,12 +673,15 @@ def first_tag_value_since(measurement: str, field: str, tag: str, since: timedel
     return _backend.first_tag_value_since(measurement, field, tag, since)
 
 
-def write_annotation(ts_ns: int, text: str) -> None:
-    _backend.write_annotation(ts_ns, text)
+def write_annotation(ts_ns: int, text: str, end_date: Optional[str] = None) -> None:
+    """end_date: the last day (YYYY-MM-DD, inclusive) of a note that covers a
+    period, such as a holiday or a course of medication."""
+    _backend.write_annotation(ts_ns, text, end_date)
 
 
-def list_annotations(since: timedelta) -> list[tuple[str, str]]:
-    """(RFC 3339 UTC timestamp, text) for each annotation, oldest first."""
+def list_annotations(since: timedelta) -> list[tuple[str, str, Optional[str]]]:
+    """(RFC 3339 UTC timestamp, text, end_date or None) for each annotation,
+    oldest first."""
     return _backend.list_annotations(since)
 
 

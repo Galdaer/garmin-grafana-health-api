@@ -546,3 +546,89 @@ class TestLifestyleEffects:
         with pytest.raises(Exception) as exc_info:
             api.get_health_lifestyle_effects(days=30, lag_days=1, outcome_metric=None)
         assert getattr(exc_info.value, "status_code", None) == 404
+
+
+class TestAnnotationEndDate:
+    def test_end_date_is_stored_and_returned(self, monkeypatch):
+        written = []
+        monkeypatch.setattr(api.db, "write_annotation", lambda ts, text, end=None: written.append((text, end)))
+        r = api.create_annotation(api.AnnotationRequest(text="break", date="2026-12-19", end_date="2027-01-03"))
+        assert r.end_date == "2027-01-03"
+        assert written == [("break", "2027-01-03")]
+
+    def test_end_date_needs_a_start_date(self):
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="break", end_date="2027-01-03"))
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_end_date_before_date_is_rejected(self):
+        with pytest.raises(Exception) as exc_info:
+            api.create_annotation(api.AnnotationRequest(text="break", date="2027-01-03", end_date="2026-12-19"))
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    def test_list_includes_end_date(self, monkeypatch):
+        monkeypatch.setattr(api.db, "list_annotations", lambda since: [
+            ("2026-12-19T12:00:00Z", "break", "2027-01-03"), ("2026-12-20T12:00:00Z", "note", None)])
+        a = api.list_annotations(days=30).annotations
+        assert a[0] == {"timestamp": "2026-12-19T12:00:00Z", "date": "2026-12-19", "text": "break",
+                        "end_date": "2027-01-03"}
+        assert a[1]["end_date"] is None
+
+
+class TestPeriodComparison:
+    def _patch(self, monkeypatch, values_by_date, notes=()):
+        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: _points(
+            sorted(values_by_date.get(m, {}).items())))
+        monkeypatch.setattr(api.db, "list_annotations", lambda since: list(notes))
+
+    def test_finished_period_lower_sleep(self, monkeypatch):
+        dates = _recent_dates(40, end_days_ago=5)
+        baseline, period = dates[:28], dates[28:]  # 28 baseline days, 12 period days
+        sleep = {d: 75.0 + (i % 3) for i, d in enumerate(baseline)}
+        sleep.update({d: 65.0 + (i % 3) for i, d in enumerate(period)})
+        self._patch(monkeypatch, {"sleepScore": sleep},
+                    notes=[(period[0] + "T12:00:00Z", "holiday", period[-1])])
+        r = api.get_health_period_comparison(start_date=period[0], end_date=period[-1], baseline_days=28,
+                                             metric="sleepScore")
+        m = r.metrics[0]
+        assert (m.period_day_count, m.baseline_day_count) == (12, 28)
+        assert m.direction == "lower_during_period"
+        assert m.low_confidence is False
+        assert r.is_ongoing is False
+        assert r.annotations == [{"date": period[0], "text": "holiday", "end_date": period[-1]}]
+
+    def test_no_meaningful_difference(self, monkeypatch):
+        dates = _recent_dates(40, end_days_ago=5)
+        sleep = {d: 70.0 + (i % 5) for i, d in enumerate(dates)}
+        self._patch(monkeypatch, {"sleepScore": sleep})
+        r = api.get_health_period_comparison(start_date=dates[28], end_date=dates[-1], baseline_days=28,
+                                             metric="sleepScore")
+        assert r.metrics[0].direction == "no_meaningful_difference"
+
+    def test_ongoing_period_needs_days(self, monkeypatch):
+        dates = _recent_dates(30)
+        self._patch(monkeypatch, {"sleepScore": {d: 70.0 + (i % 4) for i, d in enumerate(dates)}})
+        r = api.get_health_period_comparison(start_date=dates[-1], end_date=None, baseline_days=28,
+                                             metric="sleepScore")
+        assert r.is_ongoing is True
+        assert r.days_elapsed == 1
+        assert r.metrics[0].direction == "not_enough_days"
+        assert "still under way" in r.note
+
+    def test_todays_partial_steps_are_left_out(self, monkeypatch):
+        dates = _recent_dates(40)
+        steps = {d: 9000.0 + 100 * (i % 4) for i, d in enumerate(dates)}
+        steps[dates[-1]] = 1200.0  # today's running total
+        self._patch(monkeypatch, {"totalSteps": steps})
+        r = api.get_health_period_comparison(start_date=dates[28], end_date=None, baseline_days=28,
+                                             metric="totalSteps")
+        m = r.metrics[0]
+        assert m.period_day_count == 11
+        assert m.direction == "no_meaningful_difference"
+
+    def test_bad_dates_are_422(self, monkeypatch):
+        self._patch(monkeypatch, {})
+        for start, end in (("2026-13-01", None), ("2026-12-10", "2026-12-01"), ("2999-01-01", None)):
+            with pytest.raises(Exception) as exc_info:
+                api.get_health_period_comparison(start_date=start, end_date=end, baseline_days=28, metric=None)
+            assert getattr(exc_info.value, "status_code", None) == 422

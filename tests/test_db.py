@@ -91,3 +91,25 @@ def test_database_error_is_a_502():
 def test_daily_mean_tag_filter(captured):
     db.daily_mean("BloodPressure", "systolic", 7, 0, "UTC", {"posture": "sitting"})
     assert "time > now()-7d AND \"posture\" = 'sitting' GROUP BY" in captured["queries"][0]
+
+
+def test_annotation_end_date_line_and_list(monkeypatch, captured):
+    lines = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(db.requests, "post", lambda url, params=None, data=None, timeout=None: lines.append(data) or Resp())
+    db.write_annotation(5, 'say "hi"', "2027-01-03")
+    db.write_annotation(6, "plain")
+    assert lines == ['HealthAnnotations text="say \\"hi\\"",end_date="2027-01-03" 5', 'HealthAnnotations text="plain" 6']
+
+    captured["responses"].append([{"columns": ["time", "text", "end_date"],
+                                   "values": [["2026-12-19T12:00:00Z", "break", "2027-01-03"],
+                                              ["2026-12-20T12:00:00Z", "note", None]]}])
+    captured["responses"].append([{"columns": ["time", "text"], "values": [["2026-12-01T12:00:00Z", "old note"]]}])
+    assert db.list_annotations(timedelta(days=30)) == [
+        ("2026-12-19T12:00:00Z", "break", "2027-01-03"), ("2026-12-20T12:00:00Z", "note", None)]
+    assert db.list_annotations(timedelta(days=30)) == [("2026-12-01T12:00:00Z", "old note", None)]
+    assert captured["queries"][0].startswith("SELECT text, end_date FROM HealthAnnotations")
