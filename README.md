@@ -19,7 +19,7 @@ Stat Check reads health data you already collect at home. Today that means weara
 - **Context annotations** ("travel week", "new training plan") stored in the same database, so Grafana can mark them on charts. A note can cover a period (`end_date`), and `/health-period-comparison` then compares that period with the weeks before it.
 
   ![A Grafana chart of resting heart rate, overnight HRV and sleep score with a "Travel week (conference)" annotation](docs/images/grafana-annotation.png)
-- **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write or delete endpoints.
+- **An MCP server** that turns every read-only endpoint into a tool for Claude, Open WebUI or any MCP client. It reads the API's OpenAPI spec at startup, so new endpoints appear as tools with no extra code. It never exposes the write or delete endpoints. Tools have short names such as `readiness`, `trend` and `sleep_regularity`.
 - **Typed JSON** with data-quality flags (`is_stale`, `is_sparse`, `gap_days`) so an assistant doesn't report thin data with false confidence.
 
 ## Requirements
@@ -141,7 +141,29 @@ Claude Desktop (`claude_desktop_config.json`):
 docker compose --profile mcp-http up -d --build
 ```
 
-This serves Streamable HTTP at `http://localhost:8012/mcp`. It has no authentication, so don't expose it to the internet.
+This serves Streamable HTTP at `http://localhost:8012/mcp`. It has no authentication by default, so don't expose it to the internet without the sign-in below.
+
+#### Signing in with OIDC (optional)
+
+To reach the server from outside your network, for example as a custom connector in Claude, put it behind an HTTPS reverse proxy and have it sign users in with your own OpenID Connect provider (Authelia, Authentik, Keycloak, Google, ...).
+
+1. Register a confidential client with your provider, with the redirect URI `https://<your public address>/auth/callback`.
+2. Set these in `.env`. The server refuses to start if only some are set.
+
+   | Setting | Value |
+   |---|---|
+   | `MCP_PUBLIC_URL` | The server's public address, such as `https://health.example.com` |
+   | `MCP_OIDC_CONFIG_URL` | Your provider's discovery document, ending in `/.well-known/openid-configuration` |
+   | `MCP_OIDC_CLIENT_ID`, `MCP_OIDC_CLIENT_SECRET` | From step 1 |
+   | `MCP_OIDC_ALLOWED_USERS` | Who may read your data: subject IDs or emails, comma-separated |
+
+3. Restart it, then add `https://<your public address>/mcp` to your client.
+
+An email matches only if your provider's ID token includes it and marks it verified; some providers leave it out. If you're refused, the server's log shows your subject ID, which you can add to the list instead. `*` lets in everyone your provider can sign in, so use it only with a provider that is yours alone.
+
+`MCP_OIDC_SCOPES` replaces the default scopes (`openid profile email offline_access`); Google needs `openid email profile`, because it rejects `offline_access`. `MCP_OIDC_REDIRECT_URIS` replaces the MCP clients allowed to receive a sign-in, by default Claude and apps on your own computer.
+
+This protects the MCP server only. The API on port 8011 still has no sign-in, so keep it private.
 
 ### Open WebUI and other OpenAPI clients
 

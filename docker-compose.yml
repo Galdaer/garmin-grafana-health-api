@@ -44,8 +44,22 @@ services:
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8012"
+      # Optional sign-in, see "Signing in with OIDC" in the README.
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      MCP_OIDC_CONFIG_URL: ${MCP_OIDC_CONFIG_URL:-}
+      MCP_OIDC_CLIENT_ID: ${MCP_OIDC_CLIENT_ID:-}
+      MCP_OIDC_CLIENT_SECRET: ${MCP_OIDC_CLIENT_SECRET:-}
+      MCP_OIDC_ALLOWED_USERS: ${MCP_OIDC_ALLOWED_USERS:-}
+      MCP_OIDC_SCOPES: ${MCP_OIDC_SCOPES:-}
+      MCP_OIDC_REDIRECT_URIS: ${MCP_OIDC_REDIRECT_URIS:-}
+      FASTMCP_HOME: /data/fastmcp
+    volumes:
+      - mcp-data:/data  # sign-ins, so clients stay connected after an update
     ports:
       - "127.0.0.1:8012:8012"
+
+volumes:
+  mcp-data:
 
 networks:
   default:
