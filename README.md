@@ -32,7 +32,7 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 1. Clone this repository next to your garmin-grafana folder.
 2. Copy `.env.example` to `.env` and fill in the database settings from your garmin-grafana `compose.yml` (the `INFLUXDB_*` ones, or `DATABASE_BACKEND=postgres` and the `POSTGRES_*` ones), your time zone, and the name of garmin-grafana's Docker network (usually `<folder-name>_default`; check with `docker network ls`).
-3. Start the API. This pulls the published image (amd64 or arm64); pin a release with `STAT_CHECK_VERSION=0.2.0` in `.env`.
+3. Start the API. This pulls the published image (amd64 or arm64); pin a release with `STAT_CHECK_VERSION=0.3.0` in `.env`.
 
    ```bash
    docker compose pull health-api
@@ -78,7 +78,7 @@ It mounts the tokens read-only and never refreshes them, so it can't interfere w
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
 | `HEALTH_API_KEY` | empty | When set, every request except `/health` needs this key |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
-| `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.2.0` |
+| `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.3.0` |
 | `GARMIN_TOKENS_PATH` | `../garmin-grafana/garminconnect-tokens` | R-R extractor: garmin-grafana's token folder (mounted read-only) |
 | `RR_EXTRACT_INTERVAL_MINUTES` | `30` | R-R extractor: how often to look for new activities; `0` = only on `POST /extract-rr/{id}` |
 | `RR_EXTRACT_LOOKBACK_DAYS` / `RR_EXTRACT_RETRY_HOURS` | `7` / `6` | R-R extractor: how far back to look, and when to retry a failed download |
