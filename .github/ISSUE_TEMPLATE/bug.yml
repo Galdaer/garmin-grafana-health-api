@@ -1,0 +1,38 @@
+name: Bug report
+description: Something returns a wrong value, errors, or doesn't start
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions and ideas belong in [Discussions](https://github.com/Galdaer/stat-check/discussions). Please leave out real health values you don't want public; the demo data can usually reproduce a problem.
+  - type: input
+    id: version
+    attributes:
+      label: Stat Check version
+      description: Release tag or image tag, for example 0.2.0.
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Database backend
+      options:
+        - InfluxDB 1.x
+        - PostgreSQL
+        - Demo data
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the endpoint or MCP tool and the query you used.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Container logs
+      description: Relevant lines from the API or MCP container.
+      render: text
