@@ -2,7 +2,7 @@
 
 **Run the numbers on yourself.** Self-hosted, personal-baseline health analytics as a typed HTTP API and an MCP server for AI assistants.
 
-Stat Check reads health data you already collect at home. Today that means wearable data from [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) (InfluxDB or PostgreSQL), plus blood pressure you log yourself; other sources plug in as connectors. It answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the sport-science literature (Smallest Worthwhile Change, log-scale HRV, robust outlier scores).
+Stat Check reads health data you already collect at home. Today that means wearable data from [garmin-grafana](https://github.com/arpanghosh8453/garmin-grafana) (InfluxDB or PostgreSQL), plus blood pressure you log yourself; other sources plug in as connectors. It answers questions about that data: is my resting heart rate trending up, how regular is my sleep, do I sleep better after active days, has anything shifted from my own normal? Every analysis compares you with **your own history**, using methods from the research literature (Smallest Worthwhile Change with confidence intervals, log-scale HRV, robust outlier scores), and says "inconclusive" when your data can't settle the question.
 
 ![Claude answering "Is my resting heart rate trending up, and do I sleep better after active days?" through the MCP server](docs/images/claude-terminal.gif)
 
@@ -76,6 +76,7 @@ It mounts the tokens read-only and never refreshes them, so it can't interfere w
 | `POSTGRES_DATABASE` | `garmin_stats` | Database garmin-grafana writes to |
 | `POSTGRES_SSLMODE` | `prefer` | libpq `sslmode` |
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
+| `HEALTH_API_KEY` | empty | When set, every request except `/health` needs this key |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
 | `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.2.0` |
 | `GARMIN_TOKENS_PATH` | `../garmin-grafana/garminconnect-tokens` | R-R extractor: garmin-grafana's token folder (mounted read-only) |
@@ -86,7 +87,7 @@ The `POSTGRES_*` names and defaults are the same as garmin-grafana's, so you can
 
 To show annotations in Grafana, add an annotation query to a dashboard. On InfluxDB: `SELECT text FROM HealthAnnotations WHERE $timeFilter`. On PostgreSQL: `SELECT time, text FROM "HealthAnnotations" WHERE $__timeFilter(time)`.
 
-The API has no login of its own. The example compose file publishes it on `127.0.0.1` only. Keep it on your LAN or put it behind an authenticating reverse proxy.
+The example compose file publishes the API on `127.0.0.1` only. If anything else can reach it, set `HEALTH_API_KEY` (for example the output of `openssl rand -hex 32`): every request except the `/health` liveness check then needs that key, in an `X-API-Key` header or as `Authorization: Bearer <key>`. That covers reading, logging and deleting, and also the `/docs` page, which a browser can't open without the header. Give the MCP server the same `HEALTH_API_KEY`. The key travels unencrypted over plain HTTP, so use a reverse proxy with HTTPS beyond your own LAN.
 
 ### Custom metrics
 
@@ -163,11 +164,11 @@ An email matches only if your provider's ID token includes it and marks it verif
 
 `MCP_OIDC_SCOPES` replaces the default scopes (`openid profile email offline_access`); Google needs `openid email profile`, because it rejects `offline_access`. `MCP_OIDC_REDIRECT_URIS` replaces the MCP clients allowed to receive a sign-in, by default Claude and apps on your own computer.
 
-This protects the MCP server only. The API on port 8011 still has no sign-in, so keep it private.
+This protects the MCP server only. To protect the API on port 8011 as well, set `HEALTH_API_KEY` (see [Setup](#setup)).
 
 ### Open WebUI and other OpenAPI clients
 
-Point an OpenAPI tool server at `http://<host>:8011/openapi.json`. No MCP server is needed.
+Point an OpenAPI tool server at `http://<host>:8011/openapi.json`. No MCP server is needed. If you set `HEALTH_API_KEY`, enter it as the bearer token.
 
 ## Trying it without a Garmin account
 
@@ -198,7 +199,12 @@ pip install pytest
 python -m pytest -q tests
 ```
 
-The unit tests cover the statistics and the InfluxDB query building with stubbed dependencies, so they need no database.
+The unit tests cover the statistics and the InfluxDB query building with stubbed dependencies, so they need no database. A second suite runs the real FastAPI app against a fake database, checking routes, validation and the OpenAPI spec:
+
+```bash
+pip install -r api/requirements.txt httpx2
+python -m pytest -q tests_http
+```
 
 To check the PostgreSQL backend against your own data, copy your InfluxDB into a scratch PostgreSQL database with garmin-grafana's `influxdb_to_postgres.py --verify`, run one API container per backend with the same `HEALTH_METRICS_TZ`, and compare every endpoint's JSON. Apart from `generated_at`, the only expected difference is annotation timestamps: PostgreSQL keeps microseconds where InfluxDB keeps nanoseconds.
 

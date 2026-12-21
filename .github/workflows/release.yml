@@ -20,6 +20,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest
       - run: python -m pytest -q tests
+      # Separately: the unit tests stub out what these need for real.
+      - run: pip install -r api/requirements.txt httpx2
+      - run: python -m pytest -q tests_http
 
   images:
     needs: test

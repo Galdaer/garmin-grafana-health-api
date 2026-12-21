@@ -2,6 +2,8 @@
 module imports it only when it builds the server."""
 
 import importlib.util
+import sys
+import types
 
 import pytest
 
@@ -41,6 +43,42 @@ def test_short_names_come_from_the_path():
 def test_clashing_short_name_keeps_its_operation_id():
     names = server.tool_names({"paths": {"/health-sleep": _get("a"), "/sleep": _get("b")}})
     assert names == {"a": "sleep", "b": "b"}
+
+
+@pytest.mark.parametrize("key, expected", [("", {}), ("secret", {"X-API-Key": "secret"})])
+def test_api_key_is_sent_to_the_api(monkeypatch, key, expected):
+    sent = []
+
+    def fake_get(url, headers, timeout):
+        sent.append(headers)
+        return types.SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: {"paths": {}}
+        )
+
+    fake_httpx2 = types.SimpleNamespace(
+        get=fake_get, AsyncClient=lambda base_url, headers, timeout: sent.append(headers)
+    )
+    openapi = types.SimpleNamespace(
+        MCPType=types.SimpleNamespace(EXCLUDE=0, TOOL=1), RouteMap=lambda **kwargs: kwargs
+    )
+    fastmcp = types.SimpleNamespace(FastMCP=types.SimpleNamespace(from_openapi=lambda **kwargs: kwargs))
+    monkeypatch.setitem(sys.modules, "httpx2", fake_httpx2)
+    monkeypatch.setitem(sys.modules, "fastmcp", fastmcp)
+    monkeypatch.setitem(sys.modules, "fastmcp.server.providers.openapi", openapi)
+    monkeypatch.setattr(server, "API_KEY", key)
+    server.build_server({}, transport="stdio")
+    assert sent == [expected, expected]
+
+
+def test_wrong_api_key_is_explained(monkeypatch):
+    refused = types.SimpleNamespace(get=lambda *a, **k: types.SimpleNamespace(status_code=401))
+    monkeypatch.setitem(sys.modules, "httpx2", refused)
+    monkeypatch.setitem(sys.modules, "fastmcp", types.SimpleNamespace(FastMCP=None))
+    monkeypatch.setitem(
+        sys.modules, "fastmcp.server.providers.openapi", types.SimpleNamespace(MCPType=None, RouteMap=None)
+    )
+    with pytest.raises(RuntimeError, match="HEALTH_API_KEY"):
+        server.build_server({}, transport="stdio")
 
 
 def test_no_settings_means_no_sign_in():

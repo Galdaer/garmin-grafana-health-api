@@ -14,9 +14,10 @@ Full request and response schemas are in the live OpenAPI docs at
   default) would assign overnight data to the wrong day. VO2 max and fitness
   age are the exception: garmin-grafana stores them at UTC midnight, so they
   stay on UTC days.
-- **Smallest Worthwhile Change (SWC).** A change counts as real only when it
-  exceeds 0.5 x the baseline's standard deviation (Hopkins 2000), so noisy
-  metrics get a wider "stable" band than steady ones.
+- **Change, no change, or can't tell.** Comparisons of two sets of days answer
+  one of three things. See [How changes are judged](#how-changes-are-judged).
+- **Unfinished days.** Steps, distance and active calories grow until
+  midnight, so today is left out wherever days are compared or averaged.
 - **HRV on a log scale.** Overnight HRV is analysed as ln(HRV), as in most
   sport-science HRV work (Plews et al. 2013).
 - **Robust outliers.** Outliers use the modified z-score (median and MAD,
@@ -27,15 +28,73 @@ Full request and response schemas are in the live OpenAPI docs at
   it compares against is too thin, such as a 90-day trend on 91 days of
   history.
 
+## How changes are judged
+
+`/health-trend`, `/health-drift`, `/health-weekend-pattern`,
+`/health-active-rest-comparison`, `/health-lifestyle-effects` and
+`/health-period-comparison` share one test (`api/stats.py`):
+
+| Answer | When |
+|---|---|
+| Changed (`increasing`, `worse`, `higher_after_yes`, ...) | The means differ by at least 0.5 x the baseline's standard deviation (the Smallest Worthwhile Change, SWC), **and** the 95% confidence interval of the difference excludes zero |
+| No meaningful change (`stable`, `no_meaningful_difference`) | The 90% confidence interval lies entirely within +/- SWC, so a change that big is ruled out |
+| `inconclusive` | Neither: the days are too few or too variable to tell |
+
+`inconclusive` is the usual answer for a 7-day trend, because a week rarely
+holds enough evidence. Use 28 days or more to see moderate changes, and around
+90 to confirm that nothing changed. Each response includes the interval, for
+example `change_ci95_low` and `change_ci95_high`.
+
+**Why these rules:**
+
+- **0.5 SD as the size that matters.** Across 38 studies the smallest
+  difference patients noticed averaged about half a standard deviation
+  ([Norman et al. 2003](https://doi.org/10.1097/01.MLR.0000062554.74615.4C)).
+  Those were quality-of-life scores, not wearable data, and later work finds
+  values from 0.3 to 0.5 SD, so treat it as a convention. Sport science uses
+  the same idea as the SWC (Hopkins 2000).
+- **Size alone isn't enough.** Averages of a few noisy days often differ by
+  0.5 SD by luck. Judging the confidence interval against the smallest change
+  that matters, with separate answers for "no change" and "can't tell", is
+  equivalence testing
+  ([Lakens et al. 2018](https://doi.org/10.1177/2515245918770963)).
+  Magnitude-based inference, long paired with the SWC in sport science, is
+  not used: it raises the false-positive rate
+  ([Sainani 2018](https://doi.org/10.1249/MSS.0000000000001645)).
+- **Consecutive days are alike.** A week of similar days holds less
+  information than seven independent readings, so intervals are widened by the
+  day-to-day autocorrelation in your own data, as in t-tests for
+  single-person trials
+  ([Tang & Landes 2020](https://doi.org/10.1371/journal.pone.0228077)).
+- **Many tests at once.** Lifestyle effects and period comparisons correct for
+  the number of comparisons in the request (Benjamini & Hochberg 1995).
+  Drift doesn't, but only calls it multi-signal when two or more signals agree.
+- **Correlations** get the same treatment: the interval uses an effective
+  sample size, since two slowly drifting series look related by accident
+  ([Afyouni et al. 2019](https://doi.org/10.1016/j.neuroimage.2019.05.011)),
+  and the best lag must survive a Bonferroni correction for every lag tried
+  (`best_lag_is_conclusive`).
+
+**How well it works.** On simulated days with no real change, the earlier
+size-only rule reported one in 39-61% of 7-day trends. This one does in 4-5%,
+and in up to about 7% for the other comparisons. The cost is sensitivity: a
+true shift of one full SD is found by about 26% of 7-day trends and 75% of
+28-day trends.
+
+**Exceptions.** VO2 max keeps fixed thresholds (-1.0 and +1.75 mL/kg/min over
+28 days), because the watch reports it in small weekly steps. Readiness and
+the resting-HR baseline deviation score single days against your baseline, so
+they don't compare averages and aren't affected.
+
 ## Endpoints
 
 | Endpoint | What it answers |
 |---|---|
 | `GET /health-metric` | One metric over N days: latest, mean, min, max with dates, optional long-window mean |
 | `GET /health-summary` | Snapshot of resting HR, sleep, HRV, stress and VO2 max in one call |
-| `GET /health-trend` | Last N days vs the N days before, judged against SWC (VO2 max uses a 28-day window) |
+| `GET /health-trend` | Last N days vs the N days before, as increasing, decreasing, stable or inconclusive (VO2 max uses a 28-day window) |
 | `GET /health-outliers` | Unusual individual days within a window |
-| `GET /health-correlation` | Pearson correlation between two metrics, optionally testing day lags (e.g. stress today vs sleep in 3 days) |
+| `GET /health-correlation` | Pearson correlation between two metrics, with its 95% interval, optionally testing day lags (e.g. stress today vs sleep in 3 days) |
 | `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days, for the latest day that has all three (`is_stale` when that isn't today). HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones |
 | `GET /health-baseline-deviation` | Whether resting HR has stayed 1.5+ SD above your own baseline for 2+ days in a row, with respiration, steps and sleep score as context. The baseline ends two weeks before the tested days so a slow shift can't hide in it |
 | `GET /health-drift` | Slow, multi-signal change: the last 7 days vs the 60 before, across resting HR, HRV, sleep score, steps and respiration |
@@ -45,12 +104,12 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-body-battery-cycle` | Overnight Body Battery charge rate vs daytime drain rate |
 | `GET /health-threshold-count` | On how many days a metric met your own threshold (e.g. "resting HR at most 55") |
 | `GET /health-active-rest-comparison` | An outcome (e.g. sleep score) on more-active vs less-active days, with an optional next-day lag |
-| `GET /health-lifestyle-effects` | For each Garmin Connect lifestyle-journal behaviour (alcohol, caffeine, fasting, ...), next-night sleep score, HRV and resting HR after "yes" days vs "no" days. Unlogged days count in neither group; thin groups are reported as not analyzable or low-confidence |
+| `GET /health-lifestyle-effects` | For each Garmin Connect lifestyle-journal behaviour (alcohol, caffeine, fasting, ...), next-night sleep score, HRV and resting HR after "yes" days vs "no" days. Unlogged days count in neither group; thin groups are reported as not analyzable or low-confidence, and results are corrected for how many behaviours you log |
 | `GET /health-heart-rate-recovery` | Heart rate drop 60 seconds after peak effort in a recorded activity, or over the shorter window captured if the recording ends sooner |
 | `GET /health-was-active-recently` | Whether a recorded activity overlaps the last N minutes (useful for home-automation rules) |
 | `GET /health-data-summary` | Markdown document: daily table, trend and outlier summary, methodology notes |
 | `GET /health-data-summary-pdf` | The same as a PDF (needs `GOTENBERG_URL`) |
-| `GET /health-period-comparison` | Sleep score, HRV, resting HR and steps during a period (a note's `date` to `end_date`, or still under way) vs the 28 days before it, each judged against the baseline's Smallest Worthwhile Change. Notes overlapping the window are returned with it |
+| `GET /health-period-comparison` | Sleep score, HRV, resting HR and steps during a period (a note's `date` to `end_date`, or still under way) vs the 28 days before it, each judged as described above. Notes overlapping the window are returned with it |
 | `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement. Optional `end_date` (last day, inclusive) makes a note cover a period |
 | `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: a drop of 20+ mmHg systolic or 10+ mmHg diastolic on standing (Freeman et al. 2011), and separately whether pulse rose 30+ bpm |
 | `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |

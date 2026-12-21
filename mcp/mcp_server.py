@@ -16,6 +16,8 @@ import logging
 import os
 
 API_BASE_URL = os.environ.get("HEALTH_API_URL", "http://health-api:8011")
+# Needed only when the API was given the same HEALTH_API_KEY.
+API_KEY = os.environ.get("HEALTH_API_KEY", "").strip()
 TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio")
 HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MCP_PORT", "8012"))
@@ -133,10 +135,15 @@ def build_server(env=os.environ, transport: str = TRANSPORT):
 
     # stdio is one local process with nothing to sign in to.
     settings = oidc_settings(env) if transport != "stdio" else None
-    spec = httpx2.get(f"{API_BASE_URL}/openapi.json", timeout=10.0).json()
+    headers = {"X-API-Key": API_KEY} if API_KEY else {}
+    response = httpx2.get(f"{API_BASE_URL}/openapi.json", headers=headers, timeout=10.0)
+    if response.status_code == 401:
+        raise RuntimeError("The API refused the request: set HEALTH_API_KEY to the same value as the API's")
+    response.raise_for_status()
+    spec = response.json()
     return FastMCP.from_openapi(
         openapi_spec=spec,
-        client=httpx2.AsyncClient(base_url=API_BASE_URL, timeout=30.0),
+        client=httpx2.AsyncClient(base_url=API_BASE_URL, headers=headers, timeout=30.0),
         name="stat-check",
         mcp_names=tool_names(spec),
         route_maps=[

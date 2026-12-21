@@ -54,6 +54,7 @@ class _StubApp:
     put = _decorator
     on_event = _decorator
     exception_handler = _decorator
+    middleware = _decorator
 
 
 def _install_stubs():

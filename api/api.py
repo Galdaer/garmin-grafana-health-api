@@ -12,13 +12,14 @@ This is a general wellness tool. It is not a medical device and does not
 diagnose, treat or predict any condition. See the README's disclaimer.
 """
 
+import hmac
 import importlib
 import math
 import os
 import statistics
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
 import requests
@@ -27,8 +28,13 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 import db
+import stats
 
 LOCAL_TZ = os.environ.get("HEALTH_METRICS_TZ", "UTC")
+
+# Optional. When set, every request except /health must carry it (see
+# require_api_key).
+API_KEY = os.environ.get("HEALTH_API_KEY", "").strip()
 
 # Which measurement each metric field lives in (a table, on PostgreSQL). These
 # are the measurement and field names garmin-grafana (garmin-fetch-data) writes.
@@ -150,6 +156,36 @@ def database_error_handler(_request: Request, exc: db.DatabaseError):
     return JSONResponse(status_code=502, content={"detail": exc.detail})
 
 
+def has_api_key(headers) -> bool:
+    """Whether a request carries HEALTH_API_KEY, as "X-API-Key: <key>" or
+    "Authorization: Bearer <key>". Always true when no key is configured."""
+    if not API_KEY:
+        return True
+    scheme, _, token = headers.get("authorization", "").partition(" ")
+    given = headers.get("x-api-key") or (token.strip() if scheme.lower() == "bearer" else "")
+    # As bytes: compare_digest refuses non-ASCII str.
+    return hmac.compare_digest(given.encode(), API_KEY.encode())
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """Covers every route, the OpenAPI spec and docs included. /health stays
+    open for container health checks; it returns no health data."""
+    if request.url.path != "/health" and not has_api_key(request.headers):
+        return JSONResponse(status_code=401, content={"detail": "Missing or wrong API key (X-API-Key header)."})
+    return await call_next(request)
+
+
+def local_today() -> date:
+    return datetime.now(ZoneInfo(LOCAL_TZ)).date()
+
+
+def local_date(timestamp: str) -> str:
+    """Local calendar day of a stored UTC timestamp: an evening note in New
+    York has tomorrow's date in UTC."""
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(ZoneInfo(LOCAL_TZ)).date().isoformat()
+
+
 class DailyPoint(BaseModel):
     date: str
     value: float
@@ -232,6 +268,22 @@ def query_daily(
     return [DailyPoint(date=day, value=round(value, 2)) for day, value in rows]
 
 
+# Running daily totals: today's value is partial until midnight (e.g. 631
+# steps at 8:45 a.m. vs ~5-9k for full days), which would read as a steep
+# drop every morning. Anything that compares days leaves today out for these.
+# Overnight metrics (sleep score, HRV, respiration, RHR) dated today are
+# already complete, so they keep today.
+PARTIAL_TODAY_METRICS = {"totalSteps", "totalDistanceMeters", "activeKilocalories"}
+
+
+def complete_days(metric: str, points: list[DailyPoint]) -> list[DailyPoint]:
+    """The points whose day is over, or whose value can't change any more."""
+    if metric not in PARTIAL_TODAY_METRICS:
+        return points
+    today = local_today().isoformat()
+    return [p for p in points if p.date < today]
+
+
 GAP_MIN_CONSECUTIVE_DAYS = 3
 
 
@@ -276,8 +328,8 @@ def assess_data_quality(
     checks use per-measurement thresholds, not one blanket rule - daily
     summaries sync near-daily while VO2 max updates roughly weekly, so the
     same coverage ratio means something different for each."""
-    latest_date = datetime.strptime(points[-1].date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    age_days = (datetime.now(timezone.utc) - latest_date).days
+    # Points carry local dates, so their age is counted in local days too.
+    age_days = max((local_today() - date.fromisoformat(points[-1].date)).days, 0)
 
     staleness_threshold = STALENESS_THRESHOLD_DAYS.get(measurement, 3)
     is_stale = age_days > staleness_threshold
@@ -333,7 +385,10 @@ def build_health_metric_response(
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
 
-    values = [p.value for p in points]
+    # Today's running total is still reported (latest, points), but would
+    # drag the mean down and always win the minimum.
+    settled = complete_days(metric, points) or points
+    values = [p.value for p in settled]
     mean_val = round(sum(values) / len(values), 2)
     # points is ordered ascending by date (db.daily_mean returns them oldest
     # first) - Python's min/max keep the FIRST occurrence on ties,
@@ -341,7 +396,7 @@ def build_health_metric_response(
     # matters: two days often tie on integer metrics like resting HR, and
     # different clients would otherwise report different dates for the same
     # tied value.
-    reversed_points = list(reversed(points))
+    reversed_points = list(reversed(settled))
     min_point = min(reversed_points, key=lambda p: p.value)
     max_point = max(reversed_points, key=lambda p: p.value)
     latest = points[-1]
@@ -352,6 +407,7 @@ def build_health_metric_response(
     long_window_point_count: Optional[int] = None
     if long_window_days is not None and long_window_days > days:
         long_window_points = query_daily(metric, measurement, long_window_days)
+        long_window_points = complete_days(metric, long_window_points) or long_window_points
         if long_window_points:
             long_window_mean = round(sum(p.value for p in long_window_points) / len(long_window_points), 2)
             long_window_point_count = len(long_window_points)
@@ -393,7 +449,9 @@ class HealthTrendResponse(BaseModel):
     current_mean: float
     previous_mean: float
     percent_change: float
-    direction: Literal["increasing", "decreasing", "stable"]
+    # "inconclusive" = too few or too variable days to tell; not the same as
+    # "stable", which means a real change has been ruled out.
+    direction: Literal["increasing", "decreasing", "stable", "inconclusive"]
     current_point_count: int
     previous_point_count: int
     is_stale: bool
@@ -401,6 +459,10 @@ class HealthTrendResponse(BaseModel):
     gap_days: Optional[int] = None
     data_quality_note: Optional[str] = None
     smallest_worthwhile_change: Optional[float] = None
+    # Likely range (95% confidence interval) of current minus previous mean,
+    # in the metric's units. None for VO2 max, which uses fixed thresholds.
+    change_ci95_low: Optional[float] = None
+    change_ci95_high: Optional[float] = None
     coefficient_of_variation: Optional[float] = None
     # True when the previous (comparison) window is too thin to trust - for
     # example a 90-day request on 91 days of history, where the "previous
@@ -421,16 +483,44 @@ class HealthTrendResponse(BaseModel):
 # established log-normal convention.
 LOG_TRANSFORM_METRICS = {"avgOvernightHrv"}
 
-# Fallback flat-percent band, used only when the baseline window has too
-# few points (<2) to compute a standard deviation for the Smallest
-# Worthwhile Change. SWC (Hopkins 2000: 0.5 * SD of the baseline window,
-# computed on log-transformed values for HRV) is the literature-backed
-# threshold used whenever there's enough data - it adapts per-metric,
-# unlike a flat percentage. On typical data, resting HR's SWC lands near 3%
-# of its mean, close to this flat fallback, while a much noisier metric like
-# restStressPercentage can have an SWC near 20% of its mean - a flat 3% band would flag
-# nearly every day's ordinary noise as a "real" trend for that metric.
-STABLE_THRESHOLD_PCT_FALLBACK = 3.0
+# How far back to look, at least, to learn how alike consecutive days are.
+# Two 7-day windows alone are too short to measure it.
+AUTOCORRELATION_MIN_DAYS = 74
+
+
+class MetricComparison(NamedTuple):
+    result: stats.Comparison  # in log units for HRV
+    percent_difference: float
+    smallest_worthwhile_change: Optional[float]  # metric units
+    ci95_low: Optional[float]  # metric units, group minus baseline
+    ci95_high: Optional[float]
+
+
+def compare_metric_days(
+    metric: str, group: dict[str, float], baseline: dict[str, float], other_days: Optional[dict[str, float]] = None
+) -> MetricComparison:
+    """Is `group` ({date: value}) really different from `baseline`? The rule
+    and its sources are in stats.py. `other_days` are days in neither set,
+    used only to measure how alike consecutive days are."""
+    group_mean = statistics.fmean(group.values())
+    baseline_mean = statistics.fmean(baseline.values())
+    percent = round((group_mean - baseline_mean) / abs(baseline_mean) * 100, 2) if baseline_mean else 0.0
+    swc = round(stats.SWC_SD_FACTOR * statistics.stdev(baseline.values()), 4) if len(baseline) > 1 else None
+
+    sets = [group, baseline, other_days or {}]
+    use_log = metric in LOG_TRANSFORM_METRICS and all(v > 0 for days in sets for v in days.values())
+    if use_log:
+        sets = [{d: math.log(v) for d, v in days.items()} for days in sets]
+    result = stats.compare_days(sets[0], sets[1], stats.lag1_autocorrelation(sets))
+
+    low, high = result.ci95 or (None, None)
+    if low is not None and high is not None:
+        if use_log:
+            # A log difference d is a (exp(d) - 1) relative change.
+            low, high = (baseline_mean * (math.exp(bound) - 1) for bound in (low, high))
+        low, high = round(low, 2), round(high, 2)
+    return MetricComparison(result, percent, swc, low, high)
+
 
 # VO2max needs different trend handling than every other metric here, per
 # sports-science research on detraining and adaptation timescales:
@@ -470,21 +560,22 @@ def get_health_trend(
 ):
     """Window: last `period_days` (default 7) vs the equal window before it.
     Baseline: the previous window. n: `current_point_count` /
-    `previous_point_count` (readings, which can exceed days).
+    `previous_point_count` (days with data).
 
-    Compare a metric's average over the most recent `period_days` window
-    against the equal-length window immediately before it, returning percent
-    change and a direction classification. Direction is classified using the
-    Smallest Worthwhile Change (Hopkins 2000: 0.5 * SD of the baseline/
-    previous-period window) rather than a flat percent band, wherever the
-    baseline has enough points to compute a standard deviation - this
-    adapts per-metric (a noisy metric like restStressPercentage gets a much
-    wider "stable" band than a stable one like VO2_max_value), falling back to a flat percent band only when the baseline
-    window is too thin (<2 points) to compute SD at all.
+    direction is "increasing" or "decreasing" only when the means differ by
+    at least the Smallest Worthwhile Change (0.5 * SD of the previous
+    window) AND the 95% confidence interval of the difference
+    (change_ci95_low..high) excludes zero. "stable" means a change that big
+    has been ruled out. "inconclusive" means the days are too few or too
+    variable to say either; a 7-day trend usually is, so try 28 days or
+    more, and don't describe it as a change or as no change. The interval
+    allows for consecutive days being alike. HRV is compared on a log scale.
+    Running totals (steps, distance, active calories) end yesterday,
+    because today isn't over.
 
     VO2_max_value is a special case (see VO2_MAX_TREND_WINDOW_DAYS above) -
     always uses a 28-day window regardless of the requested period_days,
-    and a fixed asymmetric absolute threshold instead of SWC."""
+    and a fixed asymmetric absolute threshold instead of the test above."""
     measurement = MEASUREMENT_BY_METRIC[metric]
 
     requested_period_days: Optional[int] = None
@@ -492,8 +583,15 @@ def get_health_trend(
         requested_period_days = period_days
         period_days = VO2_MAX_TREND_WINDOW_DAYS
 
-    current_points = query_daily(metric, measurement, period_days, offset_days=0)
-    previous_points = query_daily(metric, measurement, period_days, offset_days=period_days)
+    # One query, split by date, so no day can fall into both windows.
+    last_day = local_today() - timedelta(days=1 if metric in PARTIAL_TODAY_METRICS else 0)
+    current_start = (last_day - timedelta(days=period_days - 1)).isoformat()
+    previous_start = (last_day - timedelta(days=2 * period_days - 1)).isoformat()
+    points = complete_days(
+        metric, query_daily(metric, measurement, max(2 * period_days, AUTOCORRELATION_MIN_DAYS) + 1)
+    )
+    current_points = [p for p in points if p.date >= current_start]
+    previous_points = [p for p in points if previous_start <= p.date < current_start]
 
     if not current_points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the current {period_days}-day period.")
@@ -506,62 +604,37 @@ def get_health_trend(
     current_mean = round(sum(p.value for p in current_points) / len(current_points), 2)
     previous_mean = round(sum(p.value for p in previous_points) / len(previous_points), 2)
 
-    if previous_mean == 0:
-        percent_change = 0.0
-    else:
-        percent_change = round((current_mean - previous_mean) / abs(previous_mean) * 100, 2)
-
-    # SWC computed on the previous (baseline) period's own values - this is
-    # "how much does this metric normally vary," not the current period's
-    # variability, since we're asking "did the current period move outside
-    # the range baseline noise would normally produce."
     previous_values = [p.value for p in previous_points]
-    swc: Optional[float] = None
+    comparison = compare_metric_days(
+        metric,
+        {p.date: p.value for p in current_points},
+        {p.date: p.value for p in previous_points},
+        {p.date: p.value for p in points if p.date < previous_start},
+    )
+    percent_change = comparison.percent_difference
     coefficient_of_variation: Optional[float] = None
+    if len(previous_values) >= 2 and previous_mean != 0:
+        coefficient_of_variation = round(statistics.stdev(previous_values) / abs(previous_mean) * 100, 2)
 
-    if len(previous_values) >= 2:
-        raw_sd = statistics.stdev(previous_values)
-        if metric in LOG_TRANSFORM_METRICS and all(v > 0 for v in previous_values):
-            log_values = [math.log(v) for v in previous_values]
-            log_sd = statistics.stdev(log_values)
-            # SWC in log-space translates to a percent-change threshold
-            # directly: exp(0.5*SD_log) - 1, since a change of `d` in
-            # log-space is a (exp(d)-1)*100% change in the original scale.
-            swc_log = 0.5 * log_sd
-            swc_threshold_pct = (math.exp(swc_log) - 1) * 100
-        else:
-            swc_threshold_pct = (0.5 * raw_sd / abs(previous_mean) * 100) if previous_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
-        # Reported in the metric's own units regardless of which space
-        # (log or raw) the threshold was derived in - a caller expects
-        # "how many raw units is a real change," not a log-space number.
-        swc = round(0.5 * raw_sd, 4)
-        coefficient_of_variation = round(raw_sd / abs(previous_mean) * 100, 2) if previous_mean != 0 else None
-        stable_band_pct = swc_threshold_pct
-    else:
-        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
-
-    absolute_change = current_mean - previous_mean
-
+    direction: Literal["increasing", "decreasing", "stable", "inconclusive"]
     if metric == "VO2_max_value":
-        # Fixed absolute mL/kg/min threshold instead of SWC (see
-        # VO2_MAX_TREND_WINDOW_DAYS comment above) - VO2max's day-to-day
-        # variance is too small for 0.5*SD to be a meaningful "real change"
-        # bar, it just flags Garmin's own quantization noise. Asymmetric:
-        # decline is flagged at a smaller magnitude than improvement, since
-        # detraining research shows decline happens faster than comparable
-        # gains are built.
+        # Fixed absolute mL/kg/min threshold (see VO2_MAX_TREND_WINDOW_DAYS
+        # comment above) - VO2max's day-to-day variance is too small for
+        # 0.5*SD to be a meaningful "real change" bar, it just flags Garmin's
+        # own quantization noise. Asymmetric: decline is flagged at a smaller
+        # magnitude than improvement, since detraining research shows decline
+        # happens faster than comparable gains are built.
+        absolute_change = current_mean - previous_mean
         if absolute_change <= -VO2_MAX_DECLINE_THRESHOLD:
-            direction: Literal["increasing", "decreasing", "stable"] = "decreasing"
+            direction = "decreasing"
         elif absolute_change >= VO2_MAX_IMPROVEMENT_THRESHOLD:
             direction = "increasing"
         else:
             direction = "stable"
-    elif abs(percent_change) < stable_band_pct:
-        direction = "stable"
-    elif percent_change > 0:
-        direction = "increasing"
     else:
-        direction = "decreasing"
+        direction = {"higher": "increasing", "lower": "decreasing", "same": "stable"}.get(
+            comparison.result.verdict(), "inconclusive"
+        )  # type: ignore[assignment]
 
     is_stale, is_sparse, gap_days, quality_note = assess_data_quality(measurement, current_points, period_days)
     # The same coverage rule, applied to the comparison window: a direction
@@ -591,7 +664,9 @@ def get_health_trend(
         is_sparse=is_sparse,
         gap_days=gap_days,
         data_quality_note=quality_note,
-        smallest_worthwhile_change=swc,
+        smallest_worthwhile_change=comparison.smallest_worthwhile_change,
+        change_ci95_low=None if metric == "VO2_max_value" else comparison.ci95_low,
+        change_ci95_high=None if metric == "VO2_max_value" else comparison.ci95_high,
         coefficient_of_variation=coefficient_of_variation,
         previous_is_sparse=previous_is_sparse,
         requested_period_days=requested_period_days,
@@ -829,32 +904,25 @@ def get_health_baseline_deviation():
 # over weeks slips under both. This compares the last DRIFT_RECENT_DAYS
 # mean with a DRIFT_BASELINE_DAYS baseline that ends right before it, for
 # several signals at once, and counts how many have moved the "worse" way.
-# Size of a shift = (recent mean - baseline mean) / baseline daily SD - the
-# same 0.5 x SD Smallest Worthwhile Change convention used by /health-trend
-# (Hopkins 2000), not a standard-error z, which would call tiny shifts
-# "significant" just because 7 days were averaged. HRV is compared in log
-# space (its spread scales with its level), as in the readiness index.
+# Size of a shift = (recent mean - baseline mean) / baseline daily SD. A
+# signal has drifted when that is at least 0.5 (the Smallest Worthwhile
+# Change) and its 95% confidence interval excludes zero: see stats.py. HRV is
+# compared in log space (its spread scales with its level), as in readiness.
 # Requiring 2+ signals to agree follows Cacheda et al. (Digital Health,
 # Aug 2026), where adding steps and sleep deviation to RHR raised F1.
 DRIFT_RECENT_DAYS = 7
 DRIFT_BASELINE_DAYS = 60
-DRIFT_THRESHOLD_SD = 0.5
+DRIFT_THRESHOLD_SD = stats.SWC_SD_FACTOR
 DRIFT_MIN_RECENT_POINTS = 4
 DRIFT_MIN_BASELINE_POINTS = 20
 DRIFT_MIN_AGREEING_SIGNALS = 2
-# Running daily totals: today's value is partial until midnight (e.g. 631
-# steps at 8:45 a.m. vs ~5-9k for full days), which would read as a steep
-# drop every morning. For these the windows end YESTERDAY. Overnight
-# metrics (sleep score, HRV, respiration, RHR) dated today are already
-# complete, so they keep today.
-PARTIAL_TODAY_METRICS = {"totalSteps"}
-# metric -> (direction that is "worse": +1 higher / -1 lower, log-transform)
-DRIFT_SIGNALS: dict[str, tuple[int, bool]] = {
-    "restingHeartRate": (+1, False),
-    "avgOvernightHrv": (-1, True),
-    "sleepScore": (-1, False),
-    "totalSteps": (-1, False),
-    "averageRespirationValue": (+1, False),
+# metric -> direction that is "worse": +1 higher / -1 lower
+DRIFT_SIGNALS: dict[str, int] = {
+    "restingHeartRate": +1,
+    "avgOvernightHrv": -1,
+    "sleepScore": -1,
+    "totalSteps": -1,
+    "averageRespirationValue": +1,
 }
 
 
@@ -865,7 +933,10 @@ class DriftSignal(BaseModel):
     recent_points: int
     baseline_points: int
     shift_sd: Optional[float] = None  # signed, in baseline SDs (log space for HRV)
-    direction: str  # "worse" | "better" | "stable" | "insufficient_data"
+    # 95% confidence interval of shift_sd.
+    shift_sd_ci95_low: Optional[float] = None
+    shift_sd_ci95_high: Optional[float] = None
+    direction: Literal["worse", "better", "stable", "inconclusive", "insufficient_data"]
 
 
 class DriftResponse(BaseModel):
@@ -887,10 +958,12 @@ def get_health_drift():
     """Slow, multi-signal drift: compares each of resting HR, overnight HRV
     (log), sleep score, steps and respiration over the LAST 7 DAYS against
     the 60 DAYS BEFORE THAT (baseline_start..baseline_end, non-overlapping).
-    shift_sd = (7-day mean - baseline mean) / baseline daily SD; |shift_sd|
-    >= 0.5 counts as drift, labelled worse/better by each signal's own
-    direction (RHR and respiration up = worse; HRV, sleep and steps down =
-    worse). Steps (a running daily total) use the 7 complete days ending
+    shift_sd = (7-day mean - baseline mean) / baseline daily SD. A signal
+    has drifted when |shift_sd| >= 0.5 and its 95% confidence interval
+    (shift_sd_ci95_low..high) excludes zero, labelled worse/better by each
+    signal's own direction (RHR and respiration up = worse; HRV, sleep and
+    steps down = worse). "inconclusive" = the days can't settle it, which is
+    neither drift nor its absence. Steps (a running daily total) use the 7 complete days ending
     yesterday, since today's count is partial. multi_signal_worsening is true when 2+ signals drift worse at
     the same time - a single drifting signal is common and usually benign.
     Signals with < 4 recent or < 20 baseline days report insufficient_data.
@@ -902,38 +975,42 @@ def get_health_drift():
     total_days = DRIFT_RECENT_DAYS + DRIFT_BASELINE_DAYS
 
     signals: list[DriftSignal] = []
-    for metric, (worse_dir, log_transform) in DRIFT_SIGNALS.items():
+    for metric, worse_dir in DRIFT_SIGNALS.items():
         shift_days = 1 if metric in PARTIAL_TODAY_METRICS else 0
         r_start = recent_start - timedelta(days=shift_days)
         r_end = today - timedelta(days=shift_days)
         b_start = baseline_start - timedelta(days=shift_days)
         b_end = baseline_end - timedelta(days=shift_days)
         points = query_daily(metric, MEASUREMENT_BY_METRIC[metric], total_days + shift_days)
-        recent = [p.value for p in points if str(r_start) <= p.date <= str(r_end)]
-        baseline = [p.value for p in points if str(b_start) <= p.date <= str(b_end)]
+        recent = {p.date: p.value for p in points if str(r_start) <= p.date <= str(r_end)}
+        baseline = {p.date: p.value for p in points if str(b_start) <= p.date <= str(b_end)}
         if len(recent) < DRIFT_MIN_RECENT_POINTS or len(baseline) < DRIFT_MIN_BASELINE_POINTS:
             signals.append(DriftSignal(
                 metric=metric, recent_points=len(recent), baseline_points=len(baseline),
                 direction="insufficient_data",
             ))
             continue
-        if log_transform and all(v > 0 for v in recent):
-            # geometric mean, so _zscore_against_baseline's log of it equals the mean of logs
-            recent_summary = math.exp(statistics.mean(math.log(v) for v in recent))
+        result = compare_metric_days(metric, recent, baseline).result
+        verdict = result.verdict()
+        direction: Literal["worse", "better", "stable", "inconclusive"]
+        if verdict in ("higher", "lower"):
+            direction = "worse" if result.difference * worse_dir > 0 else "better"
         else:
-            recent_summary = statistics.mean(recent)
-        shift = _zscore_against_baseline(recent_summary, baseline, log_transform=log_transform)
-        if abs(shift) < DRIFT_THRESHOLD_SD:
-            direction = "stable"
-        else:
-            direction = "worse" if shift * worse_dir > 0 else "better"
+            direction = "stable" if verdict == "same" else "inconclusive"
+        # In units of the baseline SD; 0 when the baseline never varied.
+        sd = result.smallest_worthwhile_change / stats.SWC_SD_FACTOR
+        shift, low, high = (
+            round(value / sd, 3) if sd > 0 else 0.0 for value in (result.difference, *(result.ci95 or (0.0, 0.0)))
+        )
         signals.append(DriftSignal(
             metric=metric,
-            recent_mean=round(statistics.mean(recent), 2),
-            baseline_mean=round(statistics.mean(baseline), 2),
+            recent_mean=round(statistics.fmean(recent.values()), 2),
+            baseline_mean=round(statistics.fmean(baseline.values()), 2),
             recent_points=len(recent),
             baseline_points=len(baseline),
-            shift_sd=round(shift, 3),
+            shift_sd=shift,
+            shift_sd_ci95_low=low,
+            shift_sd_ci95_high=high,
             direction=direction,
         ))
 
@@ -949,7 +1026,10 @@ def get_health_drift():
     elif worse:
         note = f"Only {worse[0].metric} has drifted unfavourably; a single drifting signal is common."
     else:
-        note = "No unfavourable drift in any signal."
+        unclear = [sig.metric for sig in signals if sig.direction == "inconclusive"]
+        note = "No clear unfavourable drift in any signal."
+        if unclear:
+            note += " Too variable to say either way: " + ", ".join(unclear) + "."
 
     return DriftResponse(
         recent_days=DRIFT_RECENT_DAYS,
@@ -1097,12 +1177,21 @@ class HealthCorrelationResponse(BaseModel):
     matched_point_count: int
     correlation_coefficient: float
     strength: Literal["none", "weak", "moderate", "strong", "very strong"]
-    direction: Literal["positive", "negative", "none"]
+    # "none" = no more than a weak relationship; "inconclusive" = can't tell.
+    direction: Literal["positive", "negative", "none", "inconclusive"]
+    # 95% confidence interval of correlation_coefficient.
+    ci95_low: Optional[float] = None
+    ci95_high: Optional[float] = None
+    is_conclusive: bool = False  # the same-day interval excludes zero
     is_sparse: bool
     data_quality_note: Optional[str] = None
     best_lag_days: Optional[int] = None
     best_lag_correlation_coefficient: Optional[float] = None
     best_lag_matched_point_count: Optional[int] = None
+    # Whether the best lag is stronger than luck explains, given how many
+    # lags were tried. If false, don't report the lag as a finding.
+    best_lag_is_conclusive: Optional[bool] = None
+    lags_tested: Optional[int] = None
 
 
 # Absolute-value bands for describing a Pearson correlation coefficient in
@@ -1122,30 +1211,10 @@ def classify_correlation_strength(r: float) -> Literal["none", "weak", "moderate
     return "very strong"
 
 
-def correlation_at_lag(
-    values_by_date_a: dict, values_by_date_b: dict, lag_days: int
-) -> tuple[Optional[float], int]:
-    """Correlate metric_a on date D against metric_b on date D+lag_days -
-    positive lag_days means metric_a LEADS metric_b (e.g. lag_days=1 tests
-    "does today's metric_a predict tomorrow's metric_b"). Returns (r, n) -
-    r is None if fewer than 3 shared pairs or either side has zero variance
-    at this lag, matching the same-day endpoint's guardrails."""
-    pairs = []
-    for date_a, value_a in values_by_date_a.items():
-        shifted_date = (datetime.strptime(date_a, "%Y-%m-%d") + timedelta(days=lag_days)).strftime("%Y-%m-%d")
-        if shifted_date in values_by_date_b:
-            pairs.append((value_a, values_by_date_b[shifted_date]))
-
-    if len(pairs) < 3:
-        return None, len(pairs)
-
-    series_a = [p[0] for p in pairs]
-    series_b = [p[1] for p in pairs]
-    try:
-        r = statistics.correlation(series_a, series_b)
-    except statistics.StatisticsError:
-        return None, len(pairs)
-    return r, len(pairs)
+CORRELATION_MIN_PAIRS = 4  # a confidence interval needs more than 3
+# An interval entirely inside +/- this (the "weak" band) rules out anything
+# stronger, which is as close to "no relationship" as data can get.
+CORRELATION_NEGLIGIBLE_R = 0.3
 
 
 @app.get("/health-correlation", response_model=HealthCorrelationResponse)
@@ -1173,19 +1242,25 @@ def get_health_correlation(
     given day is simply excluded from that day's pair, not filled with a
     guess). Offloads correlation math onto deterministic code instead of
     asking an LLM to eyeball two lists of numbers and guess whether they
-    move together.
+    move together. direction is "inconclusive" when the 95% confidence
+    interval (ci95_low..high) includes zero and stronger than weak
+    relationships can't be ruled out: then report no relationship either
+    way, whatever the coefficient. The interval allows for each metric
+    drifting slowly, which makes unrelated series look correlated.
 
     Same-day correlation (lag=0) can understate a real relationship where
     one metric predicts the OTHER on a later day rather than moving with it
     same-day (e.g. poor sleep/low HRV predicting elevated stress the next
-    day, not the same day) - max_lag_days optionally searches for this."""
+    day, not the same day) - max_lag_days optionally searches for this. The
+    best of many lags looks strong by luck alone, so best_lag_is_conclusive
+    says whether it survives correction for `lags_tested`."""
     if metric_a == metric_b:
         raise HTTPException(status_code=422, detail="metric_a and metric_b must be different metrics.")
 
     measurement_a = MEASUREMENT_BY_METRIC[metric_a]
     measurement_b = MEASUREMENT_BY_METRIC[metric_b]
-    points_a = query_daily(metric_a, measurement_a, days)
-    points_b = query_daily(metric_b, measurement_b, days)
+    points_a = complete_days(metric_a, query_daily(metric_a, measurement_a, days))
+    points_b = complete_days(metric_b, query_daily(metric_b, measurement_b, days))
 
     if not points_a:
         raise HTTPException(status_code=404, detail=f"No data found for {metric_a} in the last {days} days.")
@@ -1196,7 +1271,7 @@ def get_health_correlation(
     values_by_date_b = {p.date: p.value for p in points_b}
     shared_dates = sorted(set(values_by_date_a) & set(values_by_date_b))
 
-    if len(shared_dates) < 3:
+    if len(shared_dates) < CORRELATION_MIN_PAIRS:
         raise HTTPException(
             status_code=422,
             detail=(
@@ -1205,16 +1280,14 @@ def get_health_correlation(
             ),
         )
 
-    series_a = [values_by_date_a[d] for d in shared_dates]
-    series_b = [values_by_date_b[d] for d in shared_dates]
+    # Two slowly drifting series look correlated by accident, so how alike
+    # each one's consecutive days are widens the interval.
+    phi_product = stats.lag1_autocorrelation([values_by_date_a]) * stats.lag1_autocorrelation([values_by_date_b])
+    same_day = stats.correlate_days(values_by_date_a, values_by_date_b, 0, phi_product)
 
-    # statistics.correlation raises StatisticsError if either series has
-    # zero variance (every value identical). No correlation
-    # is computable against a constant, which is a real, reportable answer,
-    # not an error to surface as a 500.
-    try:
-        r = round(statistics.correlation(series_a, series_b), 3)
-    except statistics.StatisticsError:
+    # No correlation is computable against a constant series, which is a
+    # real, reportable answer, not an error to surface as a 500.
+    if same_day is None:
         return HealthCorrelationResponse(
             metric_a=metric_a,
             metric_b=metric_b,
@@ -1227,8 +1300,16 @@ def get_health_correlation(
             data_quality_note=f"{metric_a} or {metric_b} had no variance (a constant value) in this period - correlation is undefined.",
         )
 
+    r = round(same_day.r, 3)
     strength = classify_correlation_strength(r)
-    direction: Literal["positive", "negative", "none"] = "none" if strength == "none" else ("positive" if r > 0 else "negative")
+    is_conclusive = same_day.p_value < stats.ALPHA
+    direction: Literal["positive", "negative", "none", "inconclusive"]
+    if max(abs(bound) for bound in same_day.ci95) < CORRELATION_NEGLIGIBLE_R and strength == "none":
+        direction = "none"
+    elif is_conclusive:
+        direction = "positive" if r > 0 else "negative"
+    else:
+        direction = "inconclusive"
     is_sparse = len(shared_dates) < 5
     quality_note = (
         f"Only {len(shared_dates)} overlapping data points - correlation may not be reliable." if is_sparse else None
@@ -1238,14 +1319,23 @@ def get_health_correlation(
     best_lag_r: Optional[float] = None
     best_lag_n: Optional[int] = None
 
+    best_lag_is_conclusive: Optional[bool] = None
+    lags_tested: Optional[int] = None
+
     if max_lag_days > 0:
-        # lag=0 is already computed above (same shared_dates/r) - only test
-        # the nonzero lags here, then compare against the lag=0 result too.
-        best_lag_days, best_lag_r, best_lag_n = 0, r, len(shared_dates)
-        for lag in list(range(1, max_lag_days + 1)) + list(range(-1, -max_lag_days - 1, -1)):
-            lag_r, lag_n = correlation_at_lag(values_by_date_a, values_by_date_b, lag)
-            if lag_r is not None and abs(lag_r) > abs(best_lag_r):
-                best_lag_days, best_lag_r, best_lag_n = lag, round(lag_r, 3), lag_n
+        by_lag = {
+            lag: stats.correlate_days(values_by_date_a, values_by_date_b, lag, phi_product)
+            for lag in sorted(range(-max_lag_days, max_lag_days + 1), key=abs)
+        }
+        tested = {lag: result for lag, result in by_lag.items() if result is not None}
+        # On a tie, the lag closest to the same day.
+        best_lag_days = max(tested, key=lambda lag: abs(tested[lag].r))
+        best = tested[best_lag_days]
+        best_lag_r, best_lag_n = round(best.r, 3), best.n
+        lags_tested = len(tested)
+        # Bonferroni, over every lag: the best one can have fewer pairs than
+        # another, so the smallest p-value isn't necessarily its own.
+        best_lag_is_conclusive = best.p_value * lags_tested < stats.ALPHA
 
     return HealthCorrelationResponse(
         metric_a=metric_a,
@@ -1255,11 +1345,16 @@ def get_health_correlation(
         correlation_coefficient=r,
         strength=strength,
         direction=direction,
+        ci95_low=round(same_day.ci95[0], 3),
+        ci95_high=round(same_day.ci95[1], 3),
+        is_conclusive=is_conclusive,
         is_sparse=is_sparse,
         data_quality_note=quality_note,
         best_lag_days=best_lag_days,
         best_lag_correlation_coefficient=best_lag_r,
         best_lag_matched_point_count=best_lag_n,
+        best_lag_is_conclusive=best_lag_is_conclusive,
+        lags_tested=lags_tested,
     )
 
 
@@ -1317,7 +1412,7 @@ def get_health_outliers(
     meaningfully inflate a standard deviation, which would make a mean/SD
     z-score under-flag the very point it should catch."""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_daily(metric, measurement, days)
+    points = complete_days(metric, query_daily(metric, measurement, days))
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
@@ -1375,8 +1470,11 @@ class WeekendPatternResponse(BaseModel):
     weekday_point_count: int
     weekend_point_count: int
     percent_difference: float
-    direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference"]
+    direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference", "inconclusive"]
     smallest_worthwhile_change: Optional[float] = None
+    # 95% confidence interval of the difference, in the metric's units.
+    difference_ci95_low: Optional[float] = None
+    difference_ci95_high: Optional[float] = None
 
 
 @app.get("/health-weekend-pattern", response_model=WeekendPatternResponse)
@@ -1393,28 +1491,27 @@ def get_health_weekend_pattern(
     a genuine, individually-detectable "weekend effect" in resting HR/HRV
     (systematically different weekday vs weekend patterns, not attributable
     to chance) - this tests for the same pattern in whichever metric is
-    requested. Uses the SAME Smallest Worthwhile Change threshold as
-    /health-trend (0.5 * SD of the weekday values, the larger/more-stable
-    group) rather than a flat percent band, for the same reason SWC is used
-    elsewhere: a naturally noisy metric needs a wider "no real difference"
-    band than a stable one. Requires at least
+    requested. Same test as /health-trend: a difference counts only when it
+    reaches 0.5 * SD of the weekday values and its 95% confidence interval
+    (difference_ci95_low..high, weekend minus weekday) excludes zero;
+    "inconclusive" means the days can't settle it. Requires at least
     WEEKEND_PATTERN_MIN_OCCURRENCES distinct weekend AND weekday points -
     below that, a difference is as likely to be small-sample noise as a
     real pattern, so this 422s rather than reporting an unreliable split."""
     measurement = MEASUREMENT_BY_METRIC[metric]
-    points = query_daily(metric, measurement, days)
+    points = complete_days(metric, query_daily(metric, measurement, days))
 
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
 
-    weekday_values: list[float] = []
-    weekend_values: list[float] = []
+    weekday_values: dict[str, float] = {}
+    weekend_values: dict[str, float] = {}
     for p in points:
         # datetime.weekday(): Monday=0 ... Sunday=6. Saturday=5, Sunday=6.
         if datetime.strptime(p.date, "%Y-%m-%d").weekday() >= 5:
-            weekend_values.append(p.value)
+            weekend_values[p.date] = p.value
         else:
-            weekday_values.append(p.value)
+            weekday_values[p.date] = p.value
 
     if len(weekday_values) < WEEKEND_PATTERN_MIN_OCCURRENCES or len(weekend_values) < WEEKEND_PATTERN_MIN_OCCURRENCES:
         raise HTTPException(
@@ -1426,34 +1523,23 @@ def get_health_weekend_pattern(
             ),
         )
 
-    weekday_mean = sum(weekday_values) / len(weekday_values)
-    weekend_mean = sum(weekend_values) / len(weekend_values)
-    percent_difference = round((weekend_mean - weekday_mean) / abs(weekday_mean) * 100, 2) if weekday_mean != 0 else 0.0
-
-    swc: Optional[float] = None
-    if len(weekday_values) >= 2:
-        swc = round(0.5 * statistics.stdev(weekday_values), 4)
-        stable_band_pct = (swc / abs(weekday_mean) * 100) if weekday_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
-    else:
-        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
-
-    if abs(percent_difference) < stable_band_pct:
-        direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference"] = "no_meaningful_difference"
-    elif percent_difference > 0:
-        direction = "higher_on_weekends"
-    else:
-        direction = "higher_on_weekdays"
+    comparison = compare_metric_days(metric, weekend_values, weekday_values)
+    direction: Literal["higher_on_weekends", "higher_on_weekdays", "no_meaningful_difference", "inconclusive"] = {
+        "higher": "higher_on_weekends", "lower": "higher_on_weekdays", "same": "no_meaningful_difference"
+    }.get(comparison.result.verdict(), "inconclusive")  # type: ignore[assignment]
 
     return WeekendPatternResponse(
         metric=metric,
         days=days,
-        weekday_mean=round(weekday_mean, 2),
-        weekend_mean=round(weekend_mean, 2),
+        weekday_mean=round(statistics.fmean(weekday_values.values()), 2),
+        weekend_mean=round(statistics.fmean(weekend_values.values()), 2),
         weekday_point_count=len(weekday_values),
         weekend_point_count=len(weekend_values),
-        percent_difference=percent_difference,
+        percent_difference=comparison.percent_difference,
         direction=direction,
-        smallest_worthwhile_change=swc,
+        smallest_worthwhile_change=comparison.smallest_worthwhile_change,
+        difference_ci95_low=comparison.ci95_low,
+        difference_ci95_high=comparison.ci95_high,
     )
 
 
@@ -1647,6 +1733,13 @@ def get_health_threshold_count(
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
 
+    if metric in PARTIAL_TODAY_METRICS and points[-1].date == local_today().isoformat() and points[-1].value <= threshold:
+        # Today's running total can still pass the threshold, so it's
+        # undecided. Once past it, today counts like any other day.
+        points = points[:-1]
+        if not points:
+            raise HTTPException(status_code=404, detail=f"No complete days found for {metric} in the last {days} days.")
+
     if direction == "at_least":
         matching = [p for p in points if p.value >= threshold]
     else:
@@ -1692,8 +1785,11 @@ class ActiveRestComparisonResponse(BaseModel):
     active_day_mean: float
     rest_day_mean: float
     percent_difference: float
-    direction: Literal["higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference"]
+    direction: Literal["higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference", "inconclusive"]
     smallest_worthwhile_change: Optional[float] = None
+    # 95% confidence interval of the difference, in the metric's units.
+    difference_ci95_low: Optional[float] = None
+    difference_ci95_high: Optional[float] = None
 
 
 @app.get("/health-active-rest-comparison", response_model=ActiveRestComparisonResponse)
@@ -1712,12 +1808,15 @@ def get_health_active_rest_comparison(
     better after exercising" -> outcome_metric=sleepScore, lag_days=1.
     "Active" is defined by a median split of activeKilocalories over the
     SAME window (not a fixed calorie number), since a fixed threshold
-    wouldn't fit every fitness level. Uses the same SWC-based
-    "is this a real difference" logic as /health-weekend-pattern rather
-    than a flat percent band. Requires at least
+    wouldn't fit every fitness level. Today is left out of the split: its
+    calorie count isn't final. Same test as /health-trend, with "inconclusive"
+    when the days can't settle it; difference_ci95_low..high is the likely
+    range of active minus rest. Requires at least
     ACTIVE_REST_MIN_DAYS_PER_GROUP distinct days in EACH group after
     applying the lag, or 422s."""
-    activity_points = query_daily("activeKilocalories", MEASUREMENT_BY_METRIC["activeKilocalories"], days)
+    activity_points = complete_days(
+        "activeKilocalories", query_daily("activeKilocalories", MEASUREMENT_BY_METRIC["activeKilocalories"], days)
+    )
     if not activity_points:
         raise HTTPException(status_code=404, detail=f"No activeKilocalories data found in the last {days} days.")
 
@@ -1735,13 +1834,13 @@ def get_health_active_rest_comparison(
     # Query a slightly wider window than the activity data to make sure the
     # lag-shifted outcome dates (which can land after the activity window's
     # own end) are actually covered.
-    outcome_points = query_daily(outcome_metric, outcome_measurement, days + lag_days)
+    outcome_points = complete_days(outcome_metric, query_daily(outcome_metric, outcome_measurement, days + lag_days))
     if not outcome_points:
         raise HTTPException(status_code=404, detail=f"No data found for {outcome_metric} in the last {days} days.")
 
     outcome_by_date = {p.date: p.value for p in outcome_points}
-    active_values = [outcome_by_date[d] for d in active_dates if d in outcome_by_date]
-    rest_values = [outcome_by_date[d] for d in rest_dates if d in outcome_by_date]
+    active_values = {d: outcome_by_date[d] for d in active_dates if d in outcome_by_date}
+    rest_values = {d: outcome_by_date[d] for d in rest_dates if d in outcome_by_date}
 
     if len(active_values) < ACTIVE_REST_MIN_DAYS_PER_GROUP or len(rest_values) < ACTIVE_REST_MIN_DAYS_PER_GROUP:
         raise HTTPException(
@@ -1753,23 +1852,13 @@ def get_health_active_rest_comparison(
             ),
         )
 
-    active_mean = sum(active_values) / len(active_values)
-    rest_mean = sum(rest_values) / len(rest_values)
-    percent_difference = round((active_mean - rest_mean) / abs(rest_mean) * 100, 2) if rest_mean != 0 else 0.0
-
-    swc: Optional[float] = None
-    if len(rest_values) >= 2:
-        swc = round(0.5 * statistics.stdev(rest_values), 4)
-        stable_band_pct = (swc / abs(rest_mean) * 100) if rest_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
-    else:
-        stable_band_pct = STABLE_THRESHOLD_PCT_FALLBACK
-
-    if abs(percent_difference) < stable_band_pct:
-        direction: Literal["higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference"] = "no_meaningful_difference"
-    elif percent_difference > 0:
-        direction = "higher_after_active_days"
-    else:
-        direction = "higher_after_rest_days"
+    other_days = {d: v for d, v in outcome_by_date.items() if d not in active_values and d not in rest_values}
+    comparison = compare_metric_days(outcome_metric, active_values, rest_values, other_days)
+    direction: Literal[
+        "higher_after_active_days", "higher_after_rest_days", "no_meaningful_difference", "inconclusive"
+    ] = {
+        "higher": "higher_after_active_days", "lower": "higher_after_rest_days", "same": "no_meaningful_difference"
+    }.get(comparison.result.verdict(), "inconclusive")  # type: ignore[assignment]
 
     return ActiveRestComparisonResponse(
         outcome_metric=outcome_metric,
@@ -1778,11 +1867,13 @@ def get_health_active_rest_comparison(
         active_day_threshold_kcal=round(median_kcal, 1),
         active_day_count=len(active_values),
         rest_day_count=len(rest_values),
-        active_day_mean=round(active_mean, 2),
-        rest_day_mean=round(rest_mean, 2),
-        percent_difference=percent_difference,
+        active_day_mean=round(statistics.fmean(active_values.values()), 2),
+        rest_day_mean=round(statistics.fmean(rest_values.values()), 2),
+        percent_difference=comparison.percent_difference,
         direction=direction,
-        smallest_worthwhile_change=swc,
+        smallest_worthwhile_change=comparison.smallest_worthwhile_change,
+        difference_ci95_low=comparison.ci95_low,
+        difference_ci95_high=comparison.ci95_high,
     )
 
 
@@ -1797,8 +1888,7 @@ def get_health_active_rest_comparison(
 # left out of both groups.
 #
 # Same statistical shape as /health-active-rest-comparison (two groups of
-# days, outcome shifted by lag_days, SWC of the "no" group as the bar for a
-# real difference), but run once per behaviour and per outcome, and a
+# days, outcome shifted by lag_days, judged against the "no" group), but run once per behaviour and per outcome, and a
 # behaviour without enough days in either group is reported as such instead
 # of failing the whole request.
 LIFESTYLE_MIN_DAYS_PER_GROUP = ACTIVE_REST_MIN_DAYS_PER_GROUP
@@ -1816,7 +1906,12 @@ class LifestyleOutcome(BaseModel):
     no_mean: Optional[float] = None
     percent_difference: Optional[float] = None
     smallest_worthwhile_change: Optional[float] = None
-    direction: Literal["higher_after_yes", "lower_after_yes", "no_meaningful_difference", "not_enough_days"]
+    # 95% confidence interval of the difference, in the metric's units.
+    difference_ci95_low: Optional[float] = None
+    difference_ci95_high: Optional[float] = None
+    direction: Literal[
+        "higher_after_yes", "lower_after_yes", "no_meaningful_difference", "inconclusive", "not_enough_days"
+    ] = "inconclusive"
     low_confidence: bool = False
 
 
@@ -1837,35 +1932,36 @@ class LifestyleEffectsResponse(BaseModel):
     behaviors: list[LifestyleBehaviorEffect]
 
 
-def _compare_groups(metric: str, yes_values: list[float], no_values: list[float]) -> LifestyleOutcome:
-    if len(yes_values) < LIFESTYLE_MIN_DAYS_PER_GROUP or len(no_values) < LIFESTYLE_MIN_DAYS_PER_GROUP:
+def _compare_groups(
+    metric: str, yes: dict[str, float], no: dict[str, float], other_days: dict[str, float]
+) -> tuple[LifestyleOutcome, Optional[stats.Comparison]]:
+    """The outcome without its direction, which depends on every other
+    comparison in the same request (see get_health_lifestyle_effects)."""
+    if len(yes) < LIFESTYLE_MIN_DAYS_PER_GROUP or len(no) < LIFESTYLE_MIN_DAYS_PER_GROUP:
         return LifestyleOutcome(
-            metric=metric, yes_day_count=len(yes_values), no_day_count=len(no_values), direction="not_enough_days"
-        )
-    yes_mean = sum(yes_values) / len(yes_values)
-    no_mean = sum(no_values) / len(no_values)
-    percent_difference = round((yes_mean - no_mean) / abs(no_mean) * 100, 2) if no_mean != 0 else 0.0
-    swc = round(0.5 * statistics.stdev(no_values), 4)
-    band_pct = (swc / abs(no_mean) * 100) if no_mean != 0 else STABLE_THRESHOLD_PCT_FALLBACK
-    if abs(percent_difference) < band_pct:
-        direction: Literal["higher_after_yes", "lower_after_yes", "no_meaningful_difference", "not_enough_days"] = (
-            "no_meaningful_difference"
-        )
-    elif percent_difference > 0:
-        direction = "higher_after_yes"
-    else:
-        direction = "lower_after_yes"
+            metric=metric, yes_day_count=len(yes), no_day_count=len(no), direction="not_enough_days"
+        ), None
+    comparison = compare_metric_days(metric, yes, no, other_days)
     return LifestyleOutcome(
         metric=metric,
-        yes_day_count=len(yes_values),
-        no_day_count=len(no_values),
-        yes_mean=round(yes_mean, 2),
-        no_mean=round(no_mean, 2),
-        percent_difference=percent_difference,
-        smallest_worthwhile_change=swc,
-        direction=direction,
-        low_confidence=min(len(yes_values), len(no_values)) < LIFESTYLE_CONFIDENT_DAYS_PER_GROUP,
-    )
+        yes_day_count=len(yes),
+        no_day_count=len(no),
+        yes_mean=round(statistics.fmean(yes.values()), 2),
+        no_mean=round(statistics.fmean(no.values()), 2),
+        percent_difference=comparison.percent_difference,
+        smallest_worthwhile_change=comparison.smallest_worthwhile_change,
+        difference_ci95_low=comparison.ci95_low,
+        difference_ci95_high=comparison.ci95_high,
+        direction="inconclusive",
+        low_confidence=min(len(yes), len(no)) < LIFESTYLE_CONFIDENT_DAYS_PER_GROUP,
+    ), comparison.result
+
+
+def verdicts_together(results: list[stats.Comparison]) -> list[stats.Verdict]:
+    """Verdicts for comparisons made in one request, corrected for their
+    number: test 30 things and one or two would look real by luck."""
+    adjusted = stats.adjust_p_values([result.p_value for result in results])
+    return [result.verdict(p_value) for result, p_value in zip(results, adjusted)]
 
 
 @app.get("/health-lifestyle-effects", response_model=LifestyleEffectsResponse)
@@ -1885,8 +1981,12 @@ def get_health_lifestyle_effects(
     morning caffeine, fasting, ...), compares an outcome after days logged
     "yes" against days logged "no", e.g. "does alcohol lower my HRV the
     next night?". Unlogged days count in neither group. A difference counts
-    as real only when it exceeds the Smallest Worthwhile Change of the "no"
-    days. Behaviours with fewer than LIFESTYLE_MIN_DAYS_PER_GROUP days in a
+    as real only when it reaches the Smallest Worthwhile Change of the "no"
+    days and stays significant after correcting for how many behaviours and
+    outcomes were compared; otherwise it's "inconclusive", or
+    "no_meaningful_difference" when a difference that big is ruled out.
+    difference_ci95_low..high (yes minus no) isn't corrected, so it can
+    exclude zero on an inconclusive result. Behaviours with fewer than LIFESTYLE_MIN_DAYS_PER_GROUP days in a
     group are listed with analyzable=false and a note, not a number. This is
     a correlation in your own data, not proof of cause."""
     since = timedelta(days=days)
@@ -1902,13 +2002,15 @@ def get_health_lifestyle_effects(
 
     outcome_metrics = [outcome_metric] if outcome_metric else LIFESTYLE_DEFAULT_OUTCOMES
     outcome_by_metric = {
-        m: {p.date: p.value for p in query_daily(m, MEASUREMENT_BY_METRIC[m], days + lag_days)} for m in outcome_metrics
+        m: {p.date: p.value for p in complete_days(m, query_daily(m, MEASUREMENT_BY_METRIC[m], days + lag_days))}
+        for m in outcome_metrics
     }
 
     def shift(day: str) -> str:
         return (datetime.strptime(day, "%Y-%m-%d").date() + timedelta(days=lag_days)).isoformat()
 
     results = []
+    compared: list[tuple[LifestyleOutcome, stats.Comparison]] = []
     for behavior in behaviors:
         tags = {"behavior": behavior}
         status_by_day = dict(db.daily_mean("LifestyleJournal", "status", days, 0, "UTC", tags))
@@ -1925,9 +2027,13 @@ def get_health_lifestyle_effects(
         outcomes = []
         for m in outcome_metrics:
             by_date = outcome_by_metric[m]
-            yes_values = [by_date[shift(d)] for d in yes if shift(d) in by_date]
-            no_values = [by_date[shift(d)] for d in no if shift(d) in by_date]
-            outcomes.append(_compare_groups(m, yes_values, no_values))
+            yes_values = {shift(d): by_date[shift(d)] for d in yes if shift(d) in by_date}
+            no_values = {shift(d): by_date[shift(d)] for d in no if shift(d) in by_date}
+            other_days = {d: v for d, v in by_date.items() if d not in yes_values and d not in no_values}
+            outcome, comparison = _compare_groups(m, yes_values, no_values, other_days)
+            outcomes.append(outcome)
+            if comparison is not None:
+                compared.append((outcome, comparison))
 
         analyzable = any(o.direction != "not_enough_days" for o in outcomes)
         note = None
@@ -1959,6 +2065,11 @@ def get_health_lifestyle_effects(
 
     if not results:
         raise HTTPException(status_code=404, detail=f"No lifestyle journal entries in the last {days} days.")
+
+    for (outcome, _), verdict in zip(compared, verdicts_together([c for _, c in compared])):
+        outcome.direction = {
+            "higher": "higher_after_yes", "lower": "lower_after_yes", "same": "no_meaningful_difference"
+        }.get(verdict, "inconclusive")  # type: ignore[assignment]
 
     return LifestyleEffectsResponse(
         days=days, lag_days=lag_days, min_days_per_group=LIFESTYLE_MIN_DAYS_PER_GROUP, behaviors=results
@@ -2018,6 +2129,9 @@ def get_health_circadian_rhythm(
     # Bucket raw 15-min points into hourly sums (steps accumulated that
     # hour), keyed by the full hour timestamp (for the pooled IS/IV series)
     # AND separately by (date, hour-of-day) for RA's per-day M10/L5.
+    # Hours are summed in UTC, where none repeats or goes missing when the
+    # clocks change, and then labelled with the local day and hour.
+    local_tz = ZoneInfo(LOCAL_TZ)
     hourly_by_timestamp: dict[datetime, float] = {}
     for dt, steps in step_points:
         hour_bucket = dt.replace(minute=0, second=0, microsecond=0)
@@ -2027,7 +2141,7 @@ def get_health_circadian_rhythm(
     hourly_values = [hourly_by_timestamp[h] for h in sorted_hours]
     n = len(hourly_values)
 
-    day_count = len({h.date() for h in sorted_hours})
+    day_count = len({h.astimezone(local_tz).date() for h in sorted_hours})
     if day_count < CIRCADIAN_RHYTHM_MIN_DAYS:
         raise HTTPException(
             status_code=422,
@@ -2045,7 +2159,7 @@ def get_health_circadian_rhythm(
     # THAT relative to the grand mean, divided by the total variance.
     by_hour_of_day: dict[int, list[float]] = {}
     for h, v in zip(sorted_hours, hourly_values):
-        by_hour_of_day.setdefault(h.hour, []).append(v)
+        by_hour_of_day.setdefault(h.astimezone(local_tz).hour, []).append(v)
     avg_day = [sum(vals) / len(vals) for vals in by_hour_of_day.values()]
     p = len(avg_day)
     var_avg_day = sum((v - grand_mean) ** 2 for v in avg_day) / p
@@ -2065,10 +2179,11 @@ def get_health_circadian_rhythm(
     # the real convention (distinct from IS/IV's single pooled series).
     by_date: dict = {}
     for h, v in zip(sorted_hours, hourly_values):
-        by_date.setdefault(h.date(), {})[h.hour] = v
+        local = h.astimezone(local_tz)
+        by_date.setdefault(local.date(), {})[local.hour] = v
 
     daily_ra: list[float] = []
-    for date, hours in by_date.items():
+    for hours in by_date.values():
         if len(hours) < 24:
             continue  # partial day (first/last day in window) - skip for RA
         day_values = [hours[hh] for hh in range(24)]
@@ -2310,7 +2425,7 @@ def get_health_heart_rate_recovery(
 
     return HeartRateRecoveryResponse(
         activity_id=target_id,
-        activity_date=peak_time.date().isoformat(),
+        activity_date=peak_time.astimezone(ZoneInfo(LOCAL_TZ)).date().isoformat(),
         peak_hr=peak_hr,
         recovery_hr=recovery_hr,
         hr_drop=hr_drop,
@@ -2448,8 +2563,8 @@ def create_annotation(req: AnnotationRequest):
         try:
             # Anchor a date-only annotation at noon local time so it lands
             # unambiguously on that calendar day regardless of tz bucketing.
-            local_noon = datetime.strptime(req.date, "%Y-%m-%d").replace(hour=12)
-            ts = local_noon.astimezone(timezone.utc) if local_noon.tzinfo else local_noon.replace(tzinfo=timezone.utc)
+            local_noon = datetime.strptime(req.date, "%Y-%m-%d").replace(hour=12, tzinfo=ZoneInfo(LOCAL_TZ))
+            ts = local_noon.astimezone(timezone.utc)
         except ValueError:
             raise HTTPException(status_code=422, detail=f"Invalid date '{req.date}' - expected YYYY-MM-DD.")
     else:
@@ -2475,7 +2590,7 @@ def list_annotations(
     note that covers a period has end_date, its last day (inclusive); pass
     date and end_date to /health-period-comparison to see what changed."""
     annotations = [
-        {"timestamp": time_str, "date": time_str[:10], "text": text, "end_date": end_date}
+        {"timestamp": time_str, "date": local_date(time_str), "text": text, "end_date": end_date}
         for time_str, text, end_date in db.list_annotations(timedelta(days=days))
     ]
 
@@ -2484,9 +2599,8 @@ def list_annotations(
 
 # Period comparison: "did the holiday / the new medication / the training
 # block change anything?" Compares each metric during a period (usually one
-# from a note with an end_date) against the days just before it. Same test
-# as /health-trend: a difference counts only when it exceeds the Smallest
-# Worthwhile Change of the baseline days (0.5 * SD, in log space for HRV).
+# from a note with an end_date) against the days just before it, with the same
+# test as /health-trend.
 PERIOD_DEFAULT_METRICS = ["sleepScore", "avgOvernightHrv", "restingHeartRate", "totalSteps"]
 PERIOD_MIN_DAYS = 4  # per side, to compute a mean and an SD at all
 PERIOD_CONFIDENT_DAYS = 10  # below this on either side, low_confidence
@@ -2500,7 +2614,12 @@ class PeriodMetricComparison(BaseModel):
     baseline_mean: Optional[float] = None
     percent_difference: Optional[float] = None
     smallest_worthwhile_change: Optional[float] = None
-    direction: Literal["higher_during_period", "lower_during_period", "no_meaningful_difference", "not_enough_days"]
+    # 95% confidence interval of the difference, in the metric's units.
+    difference_ci95_low: Optional[float] = None
+    difference_ci95_high: Optional[float] = None
+    direction: Literal[
+        "higher_during_period", "lower_during_period", "no_meaningful_difference", "inconclusive", "not_enough_days"
+    ] = "inconclusive"
     low_confidence: bool = False
 
 
@@ -2517,33 +2636,25 @@ class PeriodComparisonResponse(BaseModel):
     note: Optional[str] = None
 
 
-def _compare_period(metric: str, period: list[float], baseline: list[float]) -> PeriodMetricComparison:
+def _compare_period(
+    metric: str, period: dict[str, float], baseline: dict[str, float]
+) -> tuple[PeriodMetricComparison, Optional[stats.Comparison]]:
+    """As _compare_groups: the direction is filled in once all are known."""
     counts = {"metric": metric, "period_day_count": len(period), "baseline_day_count": len(baseline)}
     if len(period) < PERIOD_MIN_DAYS or len(baseline) < PERIOD_MIN_DAYS:
-        return PeriodMetricComparison(**counts, direction="not_enough_days")
-    period_mean = statistics.mean(period)
-    baseline_mean = statistics.mean(baseline)
-    percent = round((period_mean - baseline_mean) / abs(baseline_mean) * 100, 2) if baseline_mean else 0.0
-    raw_sd = statistics.stdev(baseline)
-    if metric in LOG_TRANSFORM_METRICS and all(v > 0 for v in baseline):
-        band_pct = (math.exp(0.5 * statistics.stdev([math.log(v) for v in baseline])) - 1) * 100
-    else:
-        band_pct = (0.5 * raw_sd / abs(baseline_mean) * 100) if baseline_mean else STABLE_THRESHOLD_PCT_FALLBACK
-    if abs(percent) < band_pct:
-        direction: Literal[
-            "higher_during_period", "lower_during_period", "no_meaningful_difference", "not_enough_days"
-        ] = "no_meaningful_difference"
-    else:
-        direction = "higher_during_period" if percent > 0 else "lower_during_period"
+        return PeriodMetricComparison(**counts, direction="not_enough_days"), None
+    comparison = compare_metric_days(metric, period, baseline)
     return PeriodMetricComparison(
         **counts,
-        period_mean=round(period_mean, 2),
-        baseline_mean=round(baseline_mean, 2),
-        percent_difference=percent,
-        smallest_worthwhile_change=round(0.5 * raw_sd, 4),
-        direction=direction,
+        period_mean=round(statistics.fmean(period.values()), 2),
+        baseline_mean=round(statistics.fmean(baseline.values()), 2),
+        percent_difference=comparison.percent_difference,
+        smallest_worthwhile_change=comparison.smallest_worthwhile_change,
+        difference_ci95_low=comparison.ci95_low,
+        difference_ci95_high=comparison.ci95_high,
+        direction="inconclusive",
         low_confidence=min(len(period), len(baseline)) < PERIOD_CONFIDENT_DAYS,
-    )
+    ), comparison.result
 
 
 @app.get("/health-period-comparison", response_model=PeriodComparisonResponse)
@@ -2564,7 +2675,10 @@ def get_health_period_comparison(
     Did something change during a period, such as a holiday, a new
     medication or a training block? Take the dates from /annotations (a
     note's date and end_date). A difference counts as real only when it
-    exceeds the Smallest Worthwhile Change of the baseline days. A period
+    reaches the Smallest Worthwhile Change of the baseline days and stays
+    significant after correcting for the number of metrics; "inconclusive"
+    means the days can't settle it. difference_ci95_low..high (period minus
+    baseline) isn't corrected. A period
     still under way (end_date today or later) is compared on the days so
     far and marked is_ongoing; today's step count is left out because the
     day isn't over. Each side needs PERIOD_MIN_DAYS days; results are
@@ -2589,17 +2703,27 @@ def get_health_period_comparison(
         raise HTTPException(status_code=422, detail="The baseline starts more than 730 days ago.")
 
     results = []
+    compared: list[tuple[PeriodMetricComparison, stats.Comparison]] = []
     for m in [metric] if metric else PERIOD_DEFAULT_METRICS:
         last_day = end - timedelta(days=1) if (m in PARTIAL_TODAY_METRICS and end == today) else end
         by_date = {p.date: p.value for p in query_daily(m, MEASUREMENT_BY_METRIC[m], span_days)}
-        period = [v for d, v in by_date.items() if start.isoformat() <= d <= last_day.isoformat()]
-        baseline = [v for d, v in by_date.items() if baseline_start.isoformat() <= d <= baseline_end.isoformat()]
-        results.append(_compare_period(m, period, baseline))
+        period = {d: v for d, v in by_date.items() if start.isoformat() <= d <= last_day.isoformat()}
+        baseline = {d: v for d, v in by_date.items() if baseline_start.isoformat() <= d <= baseline_end.isoformat()}
+        result, comparison = _compare_period(m, period, baseline)
+        results.append(result)
+        if comparison is not None:
+            compared.append((result, comparison))
+    for (result, _), verdict in zip(compared, verdicts_together([c for _, c in compared])):
+        result.direction = {
+            "higher": "higher_during_period", "lower": "lower_during_period", "same": "no_meaningful_difference"
+        }.get(verdict, "inconclusive")  # type: ignore[assignment]
 
     notes = [
-        {"date": t[:10], "text": text, "end_date": note_end}
-        for t, text, note_end in db.list_annotations(timedelta(days=span_days))
-        if t[:10] <= end.isoformat() and (note_end or t[:10]) >= baseline_start.isoformat()
+        {"date": day, "text": text, "end_date": note_end}
+        for day, text, note_end in (
+            (local_date(t), text, note_end) for t, text, note_end in db.list_annotations(timedelta(days=span_days))
+        )
+        if day <= end.isoformat() and (note_end or day) >= baseline_start.isoformat()
     ]
     note = None
     if all(r.direction == "not_enough_days" for r in results):
@@ -2654,10 +2778,11 @@ DATA_SUMMARY_METHODOLOGY = """## Methodology & Data Quality Notes
 - **Wrist-derived HRV, SpO2, stress, and sleep staging are consumer-grade
   estimates** (Garmin optical/PPG sensing), not medical-grade measurements.
   Useful for trends; not comparable to ECG-derived clinical values.
-- **Trend classification** uses each metric's own Smallest Worthwhile
-  Change (0.5x that metric's prior-period standard deviation, Hopkins 2000)
-  as the "stable" band, not a fixed percentage - a naturally noisy metric
-  gets a proportionally wider stable band than a tight one.
+- **Trend classification** compares the period with the equal period before
+  it. "Increasing" or "decreasing" needs a difference of at least half the
+  earlier period's standard deviation and a 95% confidence interval that
+  excludes no change; "stable" means a difference that size was ruled out;
+  "inconclusive" means the days were too few or too variable to tell.
 - **Outlier detection** uses a modified z-score (median + MAD, Iglewicz &
   Hoaglin 1993); a flagged point is unusual relative to this person's own
   recent data, not a population norm.
@@ -3589,36 +3714,31 @@ def correct_rr_artifacts(rr: list[float]) -> tuple[list[float], list[bool], int]
     return corrected, flags, longest_run
 
 
-def _chebyshev_distance(a: list[float], b: list[float]) -> float:
-    return max(abs(x - y) for x, y in zip(a, b))
-
-
 def compute_sample_entropy(rr: list[float], m: int, r: float) -> Optional[float]:
     """Richman & Moorman 2000. Template vectors of length m (Chebyshev
-    distance, self-matches excluded - i != j - this is what distinguishes
-    SampEn from Approximate Entropy, which includes self-matches and is
-    biased upward as a result). B = matching pairs of length-m templates,
-    A = matching pairs of length-(m+1) templates. SampEn = -ln(A/B).
-    Formula checked against several independent sources."""
+    distance, self-matches excluded, which is what distinguishes SampEn from
+    Approximate Entropy). B = matching pairs of length-m templates, A =
+    matching pairs of length-(m+1) templates. SampEn = -ln(A/B).
+
+    Two templates can only match if their first values do, so templates are
+    visited in order of first value and each is checked only against those
+    within r of it, instead of against every other one."""
     n = len(rr)
-    templates_m = [rr[i:i + m] for i in range(n - m + 1)]
-    templates_m1 = [rr[i:i + m + 1] for i in range(n - m)]
-
-    b_count = 0
-    for i in range(len(templates_m)):
-        for j in range(len(templates_m)):
-            if i == j:
-                continue
-            if _chebyshev_distance(templates_m[i], templates_m[j]) < r:
+    order = sorted(range(n - m + 1), key=rr.__getitem__)
+    b_count = a_count = 0
+    for position, i in enumerate(order):
+        first = rr[i]
+        for other in range(position + 1, len(order)):
+            j = order[other]
+            if rr[j] - first >= r:
+                break
+            for k in range(1, m):
+                if abs(rr[i + k] - rr[j + k]) >= r:
+                    break
+            else:
                 b_count += 1
-
-    a_count = 0
-    for i in range(len(templates_m1)):
-        for j in range(len(templates_m1)):
-            if i == j:
-                continue
-            if _chebyshev_distance(templates_m1[i], templates_m1[j]) < r:
-                a_count += 1
+                if i + m < n and j + m < n and abs(rr[i + m] - rr[j + m]) < r:
+                    a_count += 1
 
     if b_count == 0 or a_count == 0:
         return None  # undefined - no matches found at this tolerance

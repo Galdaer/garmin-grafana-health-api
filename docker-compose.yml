@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "127.0.0.1:8011:8011"  # LAN/localhost only - the API has no login of its own
+      - "127.0.0.1:8011:8011"  # this machine only; set HEALTH_API_KEY before opening it up
 
   # Optional: R-R interval extractor for chest-strap HRV (morning HRV, Sample
   # Entropy, DFA alpha1). Same image, second process. It reads garmin-grafana's
@@ -41,6 +41,7 @@ services:
     depends_on: [health-api]
     environment:
       HEALTH_API_URL: http://health-api:8011
+      HEALTH_API_KEY: ${HEALTH_API_KEY:-}
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8012"

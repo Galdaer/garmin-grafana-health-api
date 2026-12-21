@@ -6,6 +6,7 @@ SWC leaking into the raw-units field, tie-breaking inconsistency, MAD
 zero-division, lag sign conventions)."""
 
 import math
+import random
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -69,35 +70,6 @@ class TestCorrelationStrength:
         assert api.classify_correlation_strength(r) == expected
 
 
-class TestCorrelationAtLag:
-    def test_perfect_lagged_correlation(self):
-        # b's value on day D+2 equals a's value on day D - lag 2 is perfect.
-        dates = [f"2026-06-{d:02d}" for d in range(1, 11)]
-        values_a = {d: float(i) for i, d in enumerate(dates)}
-        values_b = {
-            (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d"): float(i)
-            for i, d in enumerate(dates)
-        }
-        r, n = api.correlation_at_lag(values_a, values_b, 2)
-        assert n == 10
-        assert r == pytest.approx(1.0)
-
-    def test_too_few_pairs_returns_none(self):
-        values_a = {"2026-06-01": 1.0, "2026-06-02": 2.0}
-        values_b = {"2026-06-01": 1.0, "2026-06-02": 2.0}
-        r, n = api.correlation_at_lag(values_a, values_b, 0)
-        assert r is None
-        assert n == 2
-
-    def test_constant_series_returns_none(self):
-        dates = [f"2026-06-{d:02d}" for d in range(1, 6)]
-        values_a = {d: 8.8 for d in dates}
-        values_b = {d: float(i) for i, d in enumerate(dates)}
-        r, n = api.correlation_at_lag(values_a, values_b, 0)
-        assert r is None
-        assert n == 5
-
-
 class TestDetectGap:
     def test_interior_gap_detected(self):
         dates = _recent_dates(14)
@@ -149,15 +121,10 @@ class TestHealthTrendSWC:
     monkeypatched - FastAPI Query defaults are bypassed by explicit args."""
 
     def _patch(self, monkeypatch, current_values, previous_values):
-        current = _points([(d, v) for d, v in zip(_recent_dates(len(current_values)), current_values)])
-        previous = _points(
-            [(d, v) for d, v in zip(_recent_dates(len(previous_values), end_days_ago=7), previous_values)]
-        )
-
-        def fake_query(metric, measurement, days, offset_days=0):
-            return previous if offset_days > 0 else current
-
-        monkeypatch.setattr(api, "query_daily", fake_query)
+        """The two windows back to back, ending today."""
+        values = list(previous_values) + list(current_values)
+        points = _points(list(zip(_recent_dates(len(values)), values)))
+        monkeypatch.setattr(api, "query_daily", lambda metric, measurement, days, offset_days=0: points)
 
     def test_hrv_log_transform_reports_raw_units_swc(self, monkeypatch):
         # THE bug this session: the HRV branch reported log-space SD (~0.09)
@@ -167,37 +134,58 @@ class TestHealthTrendSWC:
         t = api.get_health_trend(metric="avgOvernightHrv", period_days=7)
         assert t.smallest_worthwhile_change == pytest.approx(4.3861, abs=1e-4)
         assert t.coefficient_of_variation == pytest.approx(16.08, abs=0.01)
-        # +6.54% is inside HRV's log-derived ~9.48% band - stable.
+        # Smaller than the threshold, but 7 days can't rule a real change out.
         assert t.percent_change == pytest.approx(6.54, abs=0.01)
-        assert t.direction == "stable"
+        assert t.direction == "inconclusive"
+        # The range is in ms too, around the difference of 3.57.
+        assert t.change_ci95_low < 0 < 3.57 < t.change_ci95_high < 20
 
     def test_noisy_metric_gets_wide_stable_band(self, monkeypatch):
-        # Real restStressPercentage baseline: SWC=7.1858, its threshold
-        # ~20.3% of the mean - a -8.9% change must classify stable, where
-        # the old flat-3% rule would have said "decreasing".
+        # Real restStressPercentage baseline: a -8.9% change in a metric this
+        # noisy must not be called a decrease.
         previous = [33.45, 19.42, 26.98, 35.48, 34.03, 32.69, 65.4]
         self._patch(monkeypatch, [32.21] * 7, previous)
         t = api.get_health_trend(metric="restStressPercentage", period_days=7)
         assert t.smallest_worthwhile_change == pytest.approx(7.1858, abs=1e-4)
-        assert t.direction == "stable"
-        assert abs(t.percent_change) > 3.0  # would have flipped the old flat band
+        assert t.direction == "inconclusive"
 
-    def test_thin_baseline_falls_back_to_flat_band(self, monkeypatch):
-        self._patch(monkeypatch, [43.0] * 3, [42.7])
+    def test_large_clear_change_is_reported(self, monkeypatch):
+        self._patch(monkeypatch, [60, 61, 59, 60, 62, 60, 61], [50, 51, 49, 50, 52, 50, 51])
+        t = api.get_health_trend(metric="restingHeartRate", period_days=7)
+        assert t.direction == "increasing"
+        assert 0 < t.change_ci95_low < 10 < t.change_ci95_high
+
+    def test_stable_needs_enough_days_to_rule_out_a_change(self, monkeypatch):
+        values = [50 + (i * 7 % 5) for i in range(180)]
+        self._patch(monkeypatch, values[90:], values[:90])
+        assert api.get_health_trend(metric="restingHeartRate", period_days=90).direction == "stable"
+        assert api.get_health_trend(metric="restingHeartRate", period_days=7).direction == "inconclusive"
+
+    def test_todays_partial_total_is_left_out(self, monkeypatch):
+        self._patch(monkeypatch, [8000 + 100 * (i % 3) for i in range(7)] + [300], [8000 + 100 * (i % 3) for i in range(7)])
+        for metric in ("totalSteps", "totalDistanceMeters", "activeKilocalories"):
+            t = api.get_health_trend(metric=metric, period_days=7)
+            assert t.current_period.endswith(_recent_dates(1, end_days_ago=1)[0])
+            assert (t.current_point_count, t.previous_point_count) == (7, 7)
+            assert t.current_mean > 8000
+
+    def test_vo2_max_uses_fixed_thresholds(self, monkeypatch):
+        self._patch(monkeypatch, [43.0] * 28, [42.7])
         t = api.get_health_trend(metric="VO2_max_value", period_days=15)
         assert t.smallest_worthwhile_change is None
         assert t.coefficient_of_variation is None
-        assert t.direction == "stable"  # 0.7% < flat 3% fallback
+        assert t.change_ci95_low is None
+        assert t.direction == "stable"  # +0.3 is under the 1.75 mL/kg/min threshold
 
     def test_single_reading_baseline_is_flagged(self, monkeypatch):
         # The demo-data case: 90 days requested on 91 days of history, so
-        # the previous window holds one reading. The direction is still
-        # computed, but the response must say not to trust it.
+        # the previous window holds one reading: nothing to conclude from.
         self._patch(monkeypatch, [52.0] * 90, [55.0])
         t = api.get_health_trend(metric="restingHeartRate", period_days=90)
         assert t.previous_point_count == 1
         assert t.previous_is_sparse is True
         assert t.is_sparse is False
+        assert t.direction == "inconclusive"
         assert "comparison window has only 1 data point" in t.data_quality_note
 
     def test_full_baseline_not_flagged(self, monkeypatch):
@@ -272,6 +260,24 @@ class TestHealthCorrelationEndpoint:
         )
         assert r.best_lag_days == 2
         assert r.best_lag_correlation_coefficient == pytest.approx(1.0)
+        assert r.best_lag_is_conclusive is True
+        assert r.lags_tested == 7
+        assert r.direction == "inconclusive"  # same-day is noise
+
+    def test_best_of_many_lags_on_noise_is_not_conclusive(self, monkeypatch):
+        rng = random.Random(3)
+        dates = _recent_dates(30)
+        self._patch_pair(monkeypatch, {d: rng.gauss(0, 1) for d in dates}, {d: rng.gauss(0, 1) for d in dates})
+        r = api.get_health_correlation(metric_a="sleepScore", metric_b="restingHeartRate", days=30, max_lag_days=14)
+        assert abs(r.best_lag_correlation_coefficient) > 0.3  # looks like a finding
+        assert r.best_lag_is_conclusive is False
+
+    def test_todays_partial_steps_are_left_out(self, monkeypatch):
+        dates = _recent_dates(10)
+        self._patch_pair(monkeypatch, dict(zip(dates, range(10))), dict(zip(dates, range(10))))
+        r = api.get_health_correlation(metric_a="sleepScore", metric_b="totalSteps", days=30, max_lag_days=0)
+        assert r.matched_point_count == 9
+        assert (r.direction, r.is_conclusive) == ("positive", True)
 
     def test_no_lag_param_leaves_lag_fields_none(self, monkeypatch):
         dates = [f"2026-06-{d:02d}" for d in range(1, 11)]
@@ -407,7 +413,7 @@ class TestDrift:
 
         data = {
             "restingHeartRate": series(50.0, 56.0),       # up = worse
-            "avgOvernightHrv": series(50.0, 50.5),        # stable (baseline mean is 50.5)
+            "avgOvernightHrv": series(50.0, 50.5),        # no difference
             "sleepScore": series(80.0, 70.0),             # down = worse
             "totalSteps": series(8000.0, 9000.0),         # up = better
             "averageRespirationValue": series(12.0, 12.5),
@@ -418,7 +424,10 @@ class TestDrift:
         assert by["restingHeartRate"] == "worse"
         assert by["sleepScore"] == "worse"
         assert by["totalSteps"] == "better"
-        assert by["avgOvernightHrv"] == "stable"
+        # 7 days can't rule out a half-SD shift, so this isn't "stable".
+        assert by["avgOvernightHrv"] == "inconclusive"
+        rhr = next(s for s in r.signals if s.metric == "restingHeartRate")
+        assert 0 < rhr.shift_sd_ci95_low < rhr.shift_sd < rhr.shift_sd_ci95_high
         assert r.worsening_count == 2 and r.multi_signal_worsening is True
 
     def test_insufficient_baseline(self, monkeypatch):
@@ -440,7 +449,8 @@ class TestPartialTodaySteps:
         monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: data[m])
         r = api.get_health_drift()
         s = next(x for x in r.signals if x.metric == "totalSteps")
-        assert s.direction == "stable"  # would be "worse" if today's 600 were counted
+        assert s.direction == "inconclusive"
+        assert abs(s.shift_sd) < 0.5  # far below -0.5 if today's 600 were counted
         assert s.recent_points == 7
 
     def test_today_partial_steps_ignored_by_deviation_corroboration(self, monkeypatch):
@@ -512,6 +522,21 @@ class TestLifestyleEffects:
         assert o.yes_mean == 60.0
         assert o.direction == "lower_after_yes"
         assert o.low_confidence is False
+
+    def test_many_behaviours_are_corrected_for_luck(self, monkeypatch):
+        # Ten journals of 20 behaviours that have no effect at all.
+        uncorrected = reported = 0
+        for seed in range(10):
+            rng = random.Random(seed)
+            dates = _recent_dates(80)
+            journal = {f"b{k}": {d: (rng.random() < 0.5, 0) for d in dates[:-1]} for k in range(20)}
+            self._patch(monkeypatch, journal, {d: rng.gauss(75, 5) for d in dates})
+            r = api.get_health_lifestyle_effects(days=90, lag_days=1, outcome_metric="sleepScore")
+            outcomes = [b.outcomes[0] for b in r.behaviors]
+            uncorrected += sum(o.difference_ci95_low > 0 or o.difference_ci95_high < 0 for o in outcomes)
+            reported += sum(o.direction in ("higher_after_yes", "lower_after_yes") for o in outcomes)
+        assert uncorrected >= 5  # about 5% of 200 look real by luck
+        assert reported <= 1
 
     def test_unlogged_days_are_in_neither_group(self, monkeypatch):
         dates = _recent_dates(30)
@@ -603,6 +628,13 @@ class TestPeriodComparison:
         self._patch(monkeypatch, {"sleepScore": sleep})
         r = api.get_health_period_comparison(start_date=dates[28], end_date=dates[-1], baseline_days=28,
                                              metric="sleepScore")
+        # 12 days against 28 can't rule out a difference of half an SD...
+        assert r.metrics[0].direction == "inconclusive"
+        # ...but 90 against 90 can.
+        dates = _recent_dates(180, end_days_ago=5)
+        self._patch(monkeypatch, {"sleepScore": {d: 70.0 + (i % 5) for i, d in enumerate(dates)}})
+        r = api.get_health_period_comparison(start_date=dates[90], end_date=dates[-1], baseline_days=90,
+                                             metric="sleepScore")
         assert r.metrics[0].direction == "no_meaningful_difference"
 
     def test_ongoing_period_needs_days(self, monkeypatch):
@@ -624,7 +656,7 @@ class TestPeriodComparison:
                                              metric="totalSteps")
         m = r.metrics[0]
         assert m.period_day_count == 11
-        assert m.direction == "no_meaningful_difference"
+        assert m.period_mean > 9000
 
     def test_bad_dates_are_422(self, monkeypatch):
         self._patch(monkeypatch, {})

@@ -5,6 +5,6 @@ Contributions are welcome, especially connectors for sources the maintainer can'
 In short:
 
 - Questions and ideas go in [Discussions](https://github.com/Galdaer/stat-check/discussions); Issues are for bugs.
-- Run `python -m pytest -q tests` before opening a pull request.
+- Run `python -m pytest -q tests` and `python -m pytest -q tests_http` before opening a pull request.
 - Write through `db.write_points` so both database backends work, and add unit tests with external APIs stubbed.
 - Contributions are distributed under both the AGPL-3.0 and the commercial license (see [LICENSE](LICENSE)).
