@@ -1,0 +1,13 @@
+title: "[Idea] "
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like Stat Check to do?
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: What data or device would it use?
+      description: For a new connector, name the device or app and say whether you can test against a real account.

@@ -194,7 +194,7 @@ How a connector fits in:
 - **Data fetched from an app or device**: [`api/rr_extractor.py`](api/rr_extractor.py) is the existing example. Write through `db.write_points` so both database backends work, use your own measurement (never garmin-grafana's), make re-runs safe so a repeated fetch doesn't duplicate data, and for daily values mark days you can't fully account for instead of writing a low number.
 - Add unit tests with the app's API stubbed, and say in the pull request which real account or device you checked it against.
 
-Bug reports with the endpoint, the query and what you expected are just as useful. Please leave out real health values you don't want public; the [demo data](#trying-it-without-a-garmin-account) can usually reproduce a problem.
+Questions, ideas and "how does this work?" belong in [Discussions](https://github.com/Galdaer/stat-check/discussions); keep Issues for bugs. Bug reports with the endpoint, the query and what you expected are just as useful. Please leave out real health values you don't want public; the [demo data](#trying-it-without-a-garmin-account) can usually reproduce a problem.
 
 Because Stat Check is dual licensed, by submitting a contribution you agree it may be distributed under both the AGPL-3.0 and the commercial license.
 

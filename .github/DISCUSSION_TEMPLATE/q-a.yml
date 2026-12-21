@@ -1,0 +1,29 @@
+title: "[Question] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out real health values you don't want public. The demo data can usually reproduce a problem.
+  - type: textarea
+    id: question
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Database backend
+      options:
+        - InfluxDB 1.x
+        - PostgreSQL
+        - Demo data
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What have you tried?
+      description: Endpoint or tool, the query, and what you expected. Paste relevant container logs if something fails.
