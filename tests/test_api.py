@@ -26,7 +26,7 @@ def _recent_dates(count, end_days_ago=0):
     before today in the API's local time zone, oldest first. Using UTC here
     would put "today" a day off from the API in the evening for anyone west
     of UTC, so tests that drop today's partial totals would fail then."""
-    today = datetime.now(ZoneInfo(api.LOCAL_TZ)).date()
+    today = datetime.now(ZoneInfo(api.data.LOCAL_TZ)).date()
     return [
         (today - timedelta(days=end_days_ago + count - 1 - i)).strftime("%Y-%m-%d")
         for i in range(count)
@@ -124,7 +124,7 @@ class TestHealthTrendSWC:
         """The two windows back to back, ending today."""
         values = list(previous_values) + list(current_values)
         points = _points(list(zip(_recent_dates(len(values)), values)))
-        monkeypatch.setattr(api, "query_daily", lambda metric, measurement, days, offset_days=0: points)
+        monkeypatch.setattr(api.data, "query_daily", lambda metric, measurement, days, offset_days=0: points)
 
     def test_hrv_log_transform_reports_raw_units_swc(self, monkeypatch):
         # THE bug this session: the HRV branch reported log-space SD (~0.09)
@@ -208,7 +208,7 @@ class TestHealthOutliersEndpoint:
         def fake_query(metric, measurement, days, offset_days=0):
             return points
 
-        monkeypatch.setattr(api, "query_daily", fake_query)
+        monkeypatch.setattr(api.data, "query_daily", fake_query)
 
     def test_real_window_flags_exactly_one(self, monkeypatch):
         self._patch(monkeypatch, STRESS_14D)
@@ -238,7 +238,7 @@ class TestHealthCorrelationEndpoint:
             source = values_a if metric == "sleepScore" else values_b
             return _points(sorted(source.items()))
 
-        monkeypatch.setattr(api, "query_daily", fake_query)
+        monkeypatch.setattr(api.data, "query_daily", fake_query)
 
     def test_identical_metrics_422(self):
         with pytest.raises(Exception) as exc_info:
@@ -378,7 +378,7 @@ class TestTieBreaking:
         def fake_query(metric, measurement, days, offset_days=0):
             return points
 
-        monkeypatch.setattr(api, "query_daily", fake_query)
+        monkeypatch.setattr(api.data, "query_daily", fake_query)
         r = api.build_health_metric_response("restingHeartRate", 9)
         assert r.max.value == 53.0
         assert r.max.date == dates[4]  # most recent tied date, not dates[0]
@@ -388,7 +388,7 @@ class TestBaselineDeviationGappedBaseline:
     def test_baseline_ends_14_days_before_recent(self):
         dates = _recent_dates(44)
         points = _points([(d, float(i)) for i, d in enumerate(dates)])
-        baseline = api._gapped_baseline(points, dates[-2])
+        baseline = api.readiness._gapped_baseline(points, dates[-2])
         # 28 baseline days, then 14 gap days, then the 2 tested days
         assert baseline == [float(i) for i in range(0, 28)]
 
@@ -396,7 +396,7 @@ class TestBaselineDeviationGappedBaseline:
         dates = _recent_dates(44)
         values = [50.0 + (i % 3) for i in range(28)] + [50.0 + i for i in range(14)] + [60.0, 61.0]
         pts = _points(list(zip(dates, values)))
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: pts)
         r = api.get_health_baseline_deviation()
         # The 14-day ramp is excluded from the baseline, so the last 2 days
         # stand out; an adjacent baseline would have absorbed the ramp.
@@ -418,7 +418,7 @@ class TestDrift:
             "totalSteps": series(8000.0, 9000.0),         # up = better
             "averageRespirationValue": series(12.0, 12.5),
         }
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: data[m])
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: data[m])
         r = api.get_health_drift()
         by = {s.metric: s.direction for s in r.signals}
         assert by["restingHeartRate"] == "worse"
@@ -433,7 +433,7 @@ class TestDrift:
     def test_insufficient_baseline(self, monkeypatch):
         dates = _recent_dates(10)
         pts = _points([(d, 50.0) for d in dates])
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: pts)
         r = api.get_health_drift()
         assert all(s.direction == "insufficient_data" for s in r.signals)
         assert r.multi_signal_worsening is False
@@ -446,7 +446,7 @@ class TestPartialTodaySteps:
         flat = _points([(d, 50.0 + (i % 2)) for i, d in enumerate(dates)])
         data = {m: flat for m in api.DRIFT_SIGNALS}
         data["totalSteps"] = _points(list(zip(dates, steps)))
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: data[m])
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: data[m])
         r = api.get_health_drift()
         s = next(x for x in r.signals if x.metric == "totalSteps")
         assert s.direction == "inconclusive"
@@ -457,8 +457,8 @@ class TestPartialTodaySteps:
         dates = _recent_dates(44)
         steps = [8000.0 + (i % 2) * 400 for i in range(43)] + [600.0]
         pts = _points(list(zip(dates, steps)))
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: pts)
-        assert api._corroborating("totalSteps", dates[-2:], 44, -1) is False
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: pts)
+        assert api.readiness._corroborating("totalSteps", dates[-2:], 44, -1) is False
 
 
 class TestReadiness:
@@ -469,7 +469,7 @@ class TestReadiness:
             "avgOvernightHrv": _points([(d, 50.0 + (i % 5)) for i, d in enumerate(dates)]),
             "sleepScore": _points([(d, 70.0 + (i % 4)) for i, d in enumerate(dates)]),
         }
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: series[m])
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: series[m])
         r = api.get_health_readiness()
         assert r.hrv_weight == 0.5
         expected = (r.resting_hr_z_score + r.sleep_score_z_score + 0.5 * r.hrv_z_score) / 2.5
@@ -500,7 +500,7 @@ class TestLifestyleEffects:
 
         monkeypatch.setattr(api.db, "distinct_tag_values", fake_distinct)
         monkeypatch.setattr(api.db, "daily_mean", fake_daily_mean)
-        monkeypatch.setattr(api, "query_daily", fake_query)
+        monkeypatch.setattr(api.data, "query_daily", fake_query)
 
     def test_journal_is_bucketed_by_utc_day(self):
         assert "LifestyleJournal" in api.UTC_MIDNIGHT_MEASUREMENTS
@@ -602,7 +602,7 @@ class TestAnnotationEndDate:
 
 class TestPeriodComparison:
     def _patch(self, monkeypatch, values_by_date, notes=()):
-        monkeypatch.setattr(api, "query_daily", lambda m, meas, days, offset_days=0: _points(
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: _points(
             sorted(values_by_date.get(m, {}).items())))
         monkeypatch.setattr(api.db, "list_annotations", lambda since: list(notes))
 

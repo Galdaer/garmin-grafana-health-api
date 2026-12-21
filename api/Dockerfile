@@ -8,6 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY api.py db.py stats.py rr_extractor.py ./
+COPY statcheck ./statcheck
 
 # uid 1000 is also garmin-grafana's appuser, which owns its token files: the
 # optional R-R extractor reads them through a read-only mount.

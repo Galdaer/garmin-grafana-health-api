@@ -85,7 +85,7 @@ def client(monkeypatch, written):
     }
     for name, fake in fakes.items():
         monkeypatch.setattr(api.db, name, fake)
-    monkeypatch.setattr(api, "API_KEY", "")
+    monkeypatch.setattr(api.web, "API_KEY", "")
     return TestClient(api.app)
 
 
@@ -164,7 +164,7 @@ def test_openapi_spec_suits_the_mcp_server():
 
 
 def test_api_key_guards_everything_but_health(client, monkeypatch, written):
-    monkeypatch.setattr(api, "API_KEY", "secret")
+    monkeypatch.setattr(api.web, "API_KEY", "secret")
     assert client.get("/health").status_code == 200
     for path in ("/openapi.json", "/docs", "/annotations"):
         assert client.get(path).status_code == 401

@@ -46,7 +46,7 @@ def _patch_readiness_inputs(monkeypatch):
     def fake_query(metric, measurement, days, offset_days=0):
         return [api.DailyPoint(date=f"2026-12-0{i + 1}", value=v) for i, v in enumerate(values[metric])]
 
-    monkeypatch.setattr(api, "query_daily", fake_query)
+    monkeypatch.setattr(api.data, "query_daily", fake_query)
 
 
 def _morning(date, ln_rmssd):
@@ -58,7 +58,7 @@ def _morning(date, ln_rmssd):
 
 def test_readiness_without_chest_strap_reports_wrist(monkeypatch):
     _patch_readiness_inputs(monkeypatch)
-    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: [])
+    monkeypatch.setattr(api.beats, "collect_morning_hrv", lambda days: [])
     r = api.get_health_readiness()
     assert r.hrv_source == "wrist_overnight"
     assert r.hrv_value == 44 and r.wrist_hrv_value == 44
@@ -69,7 +69,7 @@ def test_readiness_without_chest_strap_reports_wrist(monkeypatch):
 def test_readiness_uses_chest_strap_with_enough_baseline(monkeypatch):
     _patch_readiness_inputs(monkeypatch)
     baseline = [_morning(f"2026-11-2{i}", 4.0 + i * 0.01) for i in range(5)]
-    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: baseline + [_morning("2026-12-06", 4.2)])
+    monkeypatch.setattr(api.beats, "collect_morning_hrv", lambda days: baseline + [_morning("2026-12-06", 4.2)])
     r = api.get_health_readiness()
     assert (r.hrv_source, r.hrv_weight) == ("chest_strap_morning", api.READINESS_WEIGHT_HRV_CHEST)
     assert r.hrv_z_score > 2 and r.wrist_hrv_value == 44
@@ -79,20 +79,20 @@ def test_readiness_uses_chest_strap_with_enough_baseline(monkeypatch):
 def test_readiness_keeps_wrist_when_chest_baseline_is_short(monkeypatch):
     _patch_readiness_inputs(monkeypatch)
     short = [_morning(f"2026-11-2{i}", 4.0) for i in range(4)] + [_morning("2026-12-06", 4.2)]
-    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: short)
+    monkeypatch.setattr(api.beats, "collect_morning_hrv", lambda days: short)
     assert api.get_health_readiness().hrv_source == "wrist_overnight"
 
 
 def _patch_dated_readiness(monkeypatch, last_day_ago):
     """20 days of each metric, ending last_day_ago[metric] days before today."""
-    today = datetime.now(ZoneInfo(api.LOCAL_TZ)).date()
+    today = datetime.now(ZoneInfo(api.data.LOCAL_TZ)).date()
 
     def fake_query(metric, measurement, days, offset_days=0):
         end = today - timedelta(days=last_day_ago.get(metric, 0))
         return [api.DailyPoint(date=str(end - timedelta(days=19 - i)), value=50.0 + i % 4) for i in range(20)]
 
-    monkeypatch.setattr(api, "query_daily", fake_query)
-    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: [])
+    monkeypatch.setattr(api.data, "query_daily", fake_query)
+    monkeypatch.setattr(api.beats, "collect_morning_hrv", lambda days: [])
     return today
 
 

@@ -21,8 +21,9 @@ def new_york_evening(monkeypatch):
         def now(cls, tz=None):
             return EVENING_UTC.astimezone(tz)
 
-    monkeypatch.setattr(api, "LOCAL_TZ", "America/New_York")
-    monkeypatch.setattr(api, "datetime", FixedDatetime)
+    monkeypatch.setattr(api.data, "LOCAL_TZ", "America/New_York")
+    for module in (api.data, api.records, api.vitals):
+        monkeypatch.setattr(module, "datetime", FixedDatetime)
 
 
 def _points(first, values):
@@ -40,7 +41,7 @@ def test_evening_note_keeps_its_local_date(new_york_evening, monkeypatch):
 
 @pytest.mark.parametrize("zone", ["America/New_York", "UTC", "Pacific/Auckland"])
 def test_dated_note_stays_on_its_day(monkeypatch, zone):
-    monkeypatch.setattr(api, "LOCAL_TZ", zone)
+    monkeypatch.setattr(api.data, "LOCAL_TZ", zone)
     stored = []
     monkeypatch.setattr(api.db, "write_annotation", lambda ts_ns, text, end=None: stored.append(ts_ns))
     timestamp = api.create_annotation(api.AnnotationRequest(text="x", date="2026-12-20")).timestamp
@@ -59,7 +60,7 @@ def test_staleness_counts_local_days(new_york_evening):
 
 
 def test_recovery_reports_the_local_activity_date(monkeypatch):
-    monkeypatch.setattr(api, "LOCAL_TZ", "America/New_York")
+    monkeypatch.setattr(api.data, "LOCAL_TZ", "America/New_York")
     monkeypatch.setattr(api.db, "latest_tag_value", lambda *a: "1")
     series = [(EVENING_UTC + timedelta(seconds=s), 150.0 - s / 3) for s in range(90)]
     monkeypatch.setattr(api.db, "series", lambda *a, **k: series)
@@ -68,7 +69,7 @@ def test_recovery_reports_the_local_activity_date(monkeypatch):
 
 def test_circadian_days_are_local(monkeypatch):
     # Four full New York days, awake 8:00-22:00 local.
-    monkeypatch.setattr(api, "LOCAL_TZ", "America/New_York")
+    monkeypatch.setattr(api.data, "LOCAL_TZ", "America/New_York")
     start = datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc)  # local midnight
     series = [(start + timedelta(hours=h), 500.0 if 8 <= h % 24 < 22 else 0.0) for h in range(96)]
     monkeypatch.setattr(api.db, "series", lambda *a, **k: series)
@@ -80,7 +81,7 @@ def test_circadian_days_are_local(monkeypatch):
 def test_outliers_and_mean_ignore_todays_running_total(monkeypatch):
     today = api.local_today()
     points = _points(today - timedelta(days=13), [8000.0 + 100 * (i % 4) for i in range(13)] + [200.0])
-    monkeypatch.setattr(api, "query_daily", lambda *a, **k: points)
+    monkeypatch.setattr(api.data, "query_daily", lambda *a, **k: points)
     assert api.get_health_outliers(metric="totalSteps", days=14).outliers == []
     r = api.build_health_metric_response("totalSteps", 14)
     assert r.latest.value == 200.0  # still reported
@@ -89,7 +90,7 @@ def test_outliers_and_mean_ignore_todays_running_total(monkeypatch):
 
 def test_threshold_count_waits_for_todays_total(monkeypatch):
     points = _points(api.local_today() - timedelta(days=3), [9000.0, 5000.0, 9000.0, 200.0])
-    monkeypatch.setattr(api, "query_daily", lambda *a, **k: points)
+    monkeypatch.setattr(api.data, "query_daily", lambda *a, **k: points)
 
     def count(direction):
         r = api.get_health_threshold_count(metric="totalSteps", days=7, threshold=8000, direction=direction)
@@ -113,13 +114,13 @@ def test_threshold_count_waits_for_todays_total(monkeypatch):
     ],
 )
 def test_api_key(monkeypatch, headers, expected):
-    monkeypatch.setattr(api, "API_KEY", "secret")
-    assert api.has_api_key(headers) is expected
+    monkeypatch.setattr(api.web, "API_KEY", "secret")
+    assert api.web.has_api_key(headers) is expected
 
 
 def test_no_api_key_configured_allows_all(monkeypatch):
-    monkeypatch.setattr(api, "API_KEY", "")
-    assert api.has_api_key({}) is True
+    monkeypatch.setattr(api.web, "API_KEY", "")
+    assert api.web.has_api_key({}) is True
 
 
 def test_sample_entropy_matches_the_definition():
