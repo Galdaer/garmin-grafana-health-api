@@ -205,26 +205,41 @@ class _InfluxBackend:
         fields = f'text="{escape_influx_string_field(text)}"'
         if end_date:
             fields += f',end_date="{escape_influx_string_field(end_date)}"'
-        line = f"{ANNOTATIONS_MEASUREMENT} {fields} {ts_ns}"
+        self._write(f"{ANNOTATIONS_MEASUREMENT} {fields} {ts_ns}")
+
+    def _write(self, lines):
         try:
             resp = requests.post(
-                f"{INFLUXDB_URL}/write", params=_INFLUX_PARAMS, data=line, timeout=QUERY_TIMEOUT_SECONDS
+                f"{INFLUXDB_URL}/write", params=_INFLUX_PARAMS, data=lines, timeout=QUERY_TIMEOUT_SECONDS
             )
             resp.raise_for_status()
         except requests.RequestException as e:
             raise DatabaseError("write", e)
 
+    def update_annotation(self, ts_ns, new_ts_ns, text, end_date=None):
+        # An empty end_date replaces a stored one; leaving the field out would
+        # keep it. Written before the old point goes, so a failure in between
+        # leaves two notes rather than none.
+        fields = f'text="{escape_influx_string_field(text)}",end_date="{escape_influx_string_field(end_date or "")}"'
+        self._write(f"{ANNOTATIONS_MEASUREMENT} {fields} {new_ts_ns}")
+        if new_ts_ns != ts_ns:
+            self.delete_point(ANNOTATIONS_MEASUREMENT, ts_ns, {})
+
+    def get_annotation(self, ts_ns):
+        return next(iter(self._annotations(f"time = {int(ts_ns)}")), None)
+
     def list_annotations(self, since):
-        series = _influx_series(
-            f"SELECT text, end_date FROM {ANNOTATIONS_MEASUREMENT} WHERE time > now()-{_influx_duration(since)}"
-        )
+        return self._annotations(f"time > now()-{_influx_duration(since)}")
+
+    def _annotations(self, where):
+        series = _influx_series(f"SELECT text, end_date FROM {ANNOTATIONS_MEASUREMENT} WHERE {where}")
         if not series:
             return []
         # By column name: notes logged before end_date existed have no such
         # field, and a series where no point has it leaves the column out.
         columns = series[0].get("columns") or ["time", "text"]
         rows = [dict(zip(columns, values)) for values in series[0]["values"]]
-        return [(r["time"], r.get("text"), r.get("end_date")) for r in rows if r.get("text") is not None]
+        return [(r["time"], r.get("text"), r.get("end_date") or None) for r in rows if r.get("text") is not None]
 
     def write_points(self, measurement, points):
         lines = []
@@ -438,7 +453,23 @@ class _PostgresBackend:
             action="write",
         )
 
+    def update_annotation(self, ts_ns, new_ts_ns, text, end_date=None):
+        sql = self.sql
+        table = sql.Identifier(ANNOTATIONS_MEASUREMENT)
+        self._run(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS end_date text").format(table), action="write")
+        self._run(
+            sql.SQL("UPDATE {} SET time = %s, text = %s, end_date = %s WHERE time = %s").format(table),
+            (_ns_to_datetime(new_ts_ns), text, end_date, _ns_to_datetime(ts_ns)),
+            action="write",
+        )
+
+    def get_annotation(self, ts_ns):
+        return next(iter(self._annotations(self.sql.SQL("time = %s"), _ns_to_datetime(ts_ns))), None)
+
     def list_annotations(self, since):
+        return self._annotations(self.sql.SQL("time > now() - %s"), since)
+
+    def _annotations(self, where, value):
         sql = self.sql
         # A table made before end_date existed has no such column, and a
         # query naming it would read as "no notes at all" (see _run), so
@@ -449,10 +480,10 @@ class _PostgresBackend:
             (ANNOTATIONS_MEASUREMENT,),
         ))
         end_col = sql.SQL("end_date") if has_end_date else sql.SQL("NULL")
-        query = sql.SQL("SELECT time, text, {} FROM {} WHERE time > now() - %s ORDER BY time").format(
-            end_col, sql.Identifier(ANNOTATIONS_MEASUREMENT)
+        query = sql.SQL("SELECT time, text, {} FROM {} WHERE {} ORDER BY time").format(
+            end_col, sql.Identifier(ANNOTATIONS_MEASUREMENT), where
         )
-        return [(format_time(t), text, end) for t, text, end in self._run(query, (since,))]
+        return [(format_time(t), text, end) for t, text, end in self._run(query, (value,))]
 
     def write_points(self, measurement, points):
         """garmin-grafana's own PostgreSQL layout, so a table created here
@@ -610,6 +641,14 @@ def _datetime_to_ns(dt: datetime) -> int:
     return ((dt - _EPOCH) // timedelta(microseconds=1)) * 1000
 
 
+def time_to_ns(timestamp: str) -> int:
+    """Nanoseconds since 1970 of a UTC timestamp as list_annotations returns
+    it. InfluxDB gives up to nine decimals, more than a datetime can hold."""
+    whole, _, fraction = timestamp.removesuffix("Z").partition(".")
+    seconds = datetime.fromisoformat(whole).replace(tzinfo=timezone.utc) - _EPOCH
+    return int(seconds.total_seconds()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0"))
+
+
 def _pg_type(value) -> str:
     if isinstance(value, bool):
         return "boolean"
@@ -677,6 +716,20 @@ def write_annotation(ts_ns: int, text: str, end_date: Optional[str] = None) -> N
     """end_date: the last day (YYYY-MM-DD, inclusive) of a note that covers a
     period, such as a holiday or a course of medication."""
     _backend.write_annotation(ts_ns, text, end_date)
+
+
+def update_annotation(ts_ns: int, new_ts_ns: int, text: str, end_date: Optional[str] = None) -> None:
+    """Replace the note stored at ts_ns, moving it to new_ts_ns if that differs."""
+    _backend.update_annotation(ts_ns, new_ts_ns, text, end_date)
+
+
+def delete_annotation(ts_ns: int) -> None:
+    _backend.delete_point(ANNOTATIONS_MEASUREMENT, ts_ns, {})
+
+
+def get_annotation(ts_ns: int) -> Optional[tuple[str, str, Optional[str]]]:
+    """The note stored at exactly ts_ns, as in list_annotations, or None."""
+    return _backend.get_annotation(ts_ns)
 
 
 def list_annotations(since: timedelta) -> list[tuple[str, str, Optional[str]]]:

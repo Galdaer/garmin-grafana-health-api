@@ -105,8 +105,9 @@ def differences(a, b, where=""):
     if isinstance(a, float) and isinstance(b, (int, float)) or isinstance(b, float) and isinstance(a, int):
         return [] if math.isclose(a, b, rel_tol=1e-6, abs_tol=2e-3) else [f"{where}: {a} != {b}"]
     if isinstance(a, str) and isinstance(b, str):
-        # An annotation's sub-second part is arbitrary (see create_annotation).
-        a, b = (re.sub(r"(T\d\d:\d\d:\d\d)\.\d+", r"\1", s) for s in (a, b))
+        # A note's sub-second part is arbitrary (see _note_day_ns), and with it
+        # the end of its id.
+        a, b = (re.sub(r"(T\d\d:\d\d:\d\d)\.\d+|\b(\d{10})\d{9}\b", r"\1\2", s) for s in (a, b))
     return [] if a == b else [f"{where}: {a!r} != {b!r}"]
 
 
@@ -118,10 +119,23 @@ def test_every_endpoint_agrees(answers):
     assert not found, json.dumps(found, indent=1)
 
 
+def test_notes_can_be_edited_and_deleted(answers):
+    for backend in answers:
+        changes = [(a["status"], a["body"]) for a in backend if "/annotation/{" in a["path"]]
+        assert [status for status, _ in changes] == [200, 200, 422, 200, 404, 200, 404]
+        listed = [a["body"]["annotations"] for a in backend if a["path"] == "/annotations"][1:4]
+        texts = [[(n["text"], bool(n["end_date"])) for n in notes] for notes in listed]
+        assert texts == [[("travel week", True), ("reworded café 🏖", True)], [("travel week", True), ("reworded café 🏖", False)],
+                         [("travel week", True)]]
+        before, after = listed[0][1], listed[1][1]
+        assert after["date"] < before["date"] and after["id"] != before["id"]
+
+
 def test_the_demo_data_reaches_every_analysis(answers):
     """Two databases that both answer "no data" would agree as well."""
     refused = {a["call"]: a["status"] for a in answers[0] if a["status"] >= 400}
-    assert all('"nope"' in call or "bp_systolic_sitting" in call or "VO2_max_value" in call for call in refused), refused
+    assert all('"nope"' in call or "bp_systolic_sitting" in call or "VO2_max_value" in call
+               or "/annotation/" in call for call in refused), refused
 
 
 def test_every_get_endpoint_is_compared(answers):

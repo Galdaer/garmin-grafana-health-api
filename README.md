@@ -85,6 +85,16 @@ It mounts the tokens read-only and never refreshes them, so it can't interfere w
 
 The `POSTGRES_*` names and defaults are the same as garmin-grafana's, so you can copy them across. The API only reads garmin-grafana's tables. It writes its own: `HealthAnnotations` (annotations), `HeartVitalsManual` (blood pressure) and, from the extractor, `HRV_RR_Intervals` and `HRV_RR_Checked`. On PostgreSQL these use garmin-grafana's table layout, so its migration and dashboards treat them like any other.
 
+To fix or remove a note, find its `id` and use it (add `-H "X-API-Key: <key>"` if you set one):
+
+```bash
+curl "http://localhost:8011/annotations?days=30"
+curl -X PATCH http://localhost:8011/annotation/<id> -H "Content-Type: application/json" -d '{"text": "Travel week", "end_date": "2026-12-20"}'
+curl -X DELETE http://localhost:8011/annotation/<id>
+```
+
+An edit changes only what you send. `"end_date": null` turns a note about a period into a single-day one.
+
 To show annotations in Grafana, add an annotation query to a dashboard. On InfluxDB: `SELECT text FROM HealthAnnotations WHERE $timeFilter`. On PostgreSQL: `SELECT time, text FROM "HealthAnnotations" WHERE $__timeFilter(time)`.
 
 The example compose file publishes the API on `127.0.0.1` only. If anything else can reach it, set `HEALTH_API_KEY` (for example the output of `openssl rand -hex 32`): every request except the `/health` liveness check then needs that key, in an `X-API-Key` header or as `Authorization: Bearer <key>`. That covers reading, logging and deleting, and also the `/docs` page, which a browser can't open without the header. Give the MCP server the same `HEALTH_API_KEY`. The key travels unencrypted over plain HTTP, so use a reverse proxy with HTTPS beyond your own LAN.
@@ -230,7 +240,9 @@ pip install -r mcp/requirements.txt
 python -m pytest -q tests_oidc
 ```
 
-All four run on every push.
+All four run on every push, and a release is published only if they pass.
+
+`requirements.txt` in `api/` and `mcp/` lists the exact version of every package, so a release can be rebuilt as it was. After changing a `requirements.in`, regenerate it with Python 3.12: `pip-compile --strip-extras --annotation-style=line requirements.in`.
 
 ## Contributing
 

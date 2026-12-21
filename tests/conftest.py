@@ -52,6 +52,7 @@ class _StubApp:
     post = _decorator
     delete = _decorator
     put = _decorator
+    patch = _decorator
     on_event = _decorator
     exception_handler = _decorator
     middleware = _decorator
@@ -62,6 +63,7 @@ def _install_stubs():
     fastapi_stub.FastAPI = _StubApp  # type: ignore[attr-defined]
     fastapi_stub.HTTPException = _StubHTTPException  # type: ignore[attr-defined]
     fastapi_stub.Query = _stub_query  # type: ignore[attr-defined]
+    fastapi_stub.Path = _stub_query  # type: ignore[attr-defined]
     # Response / fastapi.responses are imported for the PDF and plain-text
     # exports; without stubs the whole test module would fail to import.
     fastapi_stub.Response = _StubBaseModel  # type: ignore[attr-defined]

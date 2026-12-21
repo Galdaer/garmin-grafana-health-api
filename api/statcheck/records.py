@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import HTTPException, Query
+from fastapi import HTTPException, Path, Query
 from pydantic import BaseModel
 
 import db
@@ -111,14 +111,61 @@ class AnnotationRequest(BaseModel):
 
 class AnnotationResponse(BaseModel):
     success: bool
+    id: str  # for editing or deleting the note
     text: str
     timestamp: str
     end_date: Optional[str] = None
 
 
+class AnnotationEdit(BaseModel):
+    """Only the fields given are changed."""
+
+    text: Optional[str] = None
+    date: Optional[str] = None  # YYYY-MM-DD: moves the note to that day
+    end_date: Optional[str] = None  # null or "" makes it a single-day note
+
+
 class AnnotationsListResponse(BaseModel):
     days: int
     annotations: list[dict]
+
+
+def _note_text(text: str) -> str:
+    text = text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Annotation text must not be empty.")
+    if len(text) > 500:
+        raise HTTPException(status_code=422, detail="Annotation text too long (max 500 chars).")
+    return text
+
+
+def _check_note_period(start: str, end: str) -> None:
+    try:
+        start_day = datetime.strptime(start, "%Y-%m-%d").date()
+        end_day = datetime.strptime(end, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid date or end_date - expected YYYY-MM-DD.")
+    if end_day < start_day:
+        raise HTTPException(status_code=422, detail=f"end_date ({end}) is before date ({start}).")
+
+
+def _note_day_ns(day: str) -> int:
+    """When to store a note that has a date but no time: noon local time, so
+    it lands unambiguously on that calendar day regardless of tz bucketing.
+
+    InfluxDB keeps one point per (measurement, tags, timestamp), so a second
+    note at exactly noon would silently overwrite the first. A sub-second
+    offset keeps them distinct and still on that day."""
+    try:
+        noon = datetime.strptime(day, "%Y-%m-%d").replace(hour=12, tzinfo=ZoneInfo(data.LOCAL_TZ))
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"Invalid date '{day}' - expected YYYY-MM-DD.")
+    # Whole microseconds, the finest PostgreSQL keeps: the time is the note's id.
+    return int(noon.timestamp()) * 1_000_000_000 + time.time_ns() % 1_000_000_000 // 1000 * 1000
+
+
+def _ns_to_iso(ts_ns: int) -> str:
+    return datetime.fromtimestamp(ts_ns // 1_000_000_000, timezone.utc).isoformat()
 
 
 @app.post("/annotation", response_model=AnnotationResponse)
@@ -129,44 +176,59 @@ def create_annotation(req: AnnotationRequest):
     markers, n-of-1 trend data can't separate an intervention effect from
     drift. Written to the database (not a local file) so Grafana can draw them as vertical annotation
     lines across every chart (add an annotation query on HealthAnnotations)."""
-    text = req.text.strip()
-    if not text:
-        raise HTTPException(status_code=422, detail="Annotation text must not be empty.")
-    if len(text) > 500:
-        raise HTTPException(status_code=422, detail="Annotation text too long (max 500 chars).")
-
+    text = _note_text(req.text)
     if req.end_date is not None:
         if req.date is None:
             raise HTTPException(status_code=422, detail="end_date needs a start date: give date as well.")
-        try:
-            start_day = datetime.strptime(req.date, "%Y-%m-%d").date()
-            end_day = datetime.strptime(req.end_date, "%Y-%m-%d").date()
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid date or end_date - expected YYYY-MM-DD.")
-        if end_day < start_day:
-            raise HTTPException(status_code=422, detail="end_date is before date.")
-
+        _check_note_period(req.date, req.end_date)
     if req.date is not None:
-        try:
-            # Anchor a date-only annotation at noon local time so it lands
-            # unambiguously on that calendar day regardless of tz bucketing.
-            local_noon = datetime.strptime(req.date, "%Y-%m-%d").replace(hour=12, tzinfo=ZoneInfo(data.LOCAL_TZ))
-            ts = local_noon.astimezone(timezone.utc)
-        except ValueError:
-            raise HTTPException(status_code=422, detail=f"Invalid date '{req.date}' - expected YYYY-MM-DD.")
+        ts_ns = _note_day_ns(req.date)
     else:
-        ts = datetime.now(timezone.utc)
-
-    ts_ns = int(ts.timestamp() * 1_000_000_000)
-    if req.date is not None:
-        # InfluxDB keeps one point per (measurement, tags, timestamp): every
-        # date-only annotation for a day lands on the same noon timestamp, so
-        # a second one would silently overwrite the first. A sub-second
-        # offset keeps them distinct and still on that day.
-        ts_ns += time.time_ns() % 1_000_000_000
+        ts_ns = int(datetime.now(timezone.utc).timestamp() * 1_000_000) * 1000
     db.write_annotation(ts_ns, text, req.end_date)
 
-    return AnnotationResponse(success=True, text=text, timestamp=ts.isoformat(), end_date=req.end_date)
+    return AnnotationResponse(success=True, id=str(ts_ns), text=text, timestamp=_ns_to_iso(ts_ns), end_date=req.end_date)
+
+
+NoteId = Path(..., pattern=r"^\d{1,19}$", description="The note's id, from /annotations")
+
+
+def _stored_note(note_id: str) -> tuple[str, str, Optional[str]]:
+    # 19 digits reach past InfluxDB's 64-bit times.
+    note = db.get_annotation(int(note_id)) if int(note_id) < 2**63 else None
+    if note is None:
+        raise HTTPException(status_code=404, detail=f"No note with id {note_id}. GET /annotations lists them.")
+    return note
+
+
+@app.patch("/annotation/{note_id}", response_model=AnnotationResponse)
+def edit_annotation(req: AnnotationEdit, note_id: str = NoteId):
+    """Correct a note's text, date or end_date. Fields left out keep their
+    value; an end_date of null removes it. Moving a note to another day gives
+    it a new id, returned here."""
+    timestamp, text, end_date = _stored_note(note_id)
+    old_day = local_date(timestamp)
+    if req.text is not None:
+        text = _note_text(req.text)
+    if "end_date" in req.model_fields_set:
+        end_date = req.end_date or None
+    day = old_day if req.date is None else req.date
+    if end_date is not None:
+        _check_note_period(day, end_date)
+    ts_ns = int(note_id)
+    new_ts_ns = ts_ns if day == old_day else _note_day_ns(day)
+    db.update_annotation(ts_ns, new_ts_ns, text, end_date)
+
+    return AnnotationResponse(success=True, id=str(new_ts_ns), text=text, timestamp=_ns_to_iso(new_ts_ns), end_date=end_date)
+
+
+@app.delete("/annotation/{note_id}", response_model=AnnotationResponse)
+def delete_annotation(note_id: str = NoteId):
+    """Delete one note for good. Returns what was deleted, so a mistake can
+    be logged again."""
+    timestamp, text, end_date = _stored_note(note_id)
+    db.delete_annotation(int(note_id))
+    return AnnotationResponse(success=True, id=note_id, text=text, timestamp=timestamp, end_date=end_date)
 
 
 @app.get("/annotations", response_model=AnnotationsListResponse)
@@ -177,7 +239,13 @@ def list_annotations(
     note that covers a period has end_date, its last day (inclusive); pass
     date and end_date to /health-period-comparison to see what changed."""
     annotations = [
-        {"timestamp": time_str, "date": local_date(time_str), "text": text, "end_date": end_date}
+        {
+            "id": str(db.time_to_ns(time_str)),
+            "timestamp": time_str,
+            "date": local_date(time_str),
+            "text": text,
+            "end_date": end_date,
+        }
         for time_str, text, end_date in db.list_annotations(timedelta(days=days))
     ]
 

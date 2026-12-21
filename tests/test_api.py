@@ -344,7 +344,7 @@ class TestAnnotations:
 
             return _Resp()
 
-        ticks = iter([111, 222])
+        ticks = iter([111_000, 222_000])
         monkeypatch.setattr(api.time, "time_ns", lambda: next(ticks))
         monkeypatch.setattr(api.requests, "post", fake_post)
         api.create_annotation(api.AnnotationRequest(text="a", date="2026-07-01"))
@@ -595,7 +595,7 @@ class TestAnnotationEndDate:
         monkeypatch.setattr(api.db, "list_annotations", lambda since: [
             ("2026-12-19T12:00:00Z", "break", "2027-01-03"), ("2026-12-20T12:00:00Z", "note", None)])
         a = api.list_annotations(days=30).annotations
-        assert a[0] == {"timestamp": "2026-12-19T12:00:00Z", "date": "2026-12-19", "text": "break",
+        assert a[0] == {"id": "1797681600000000000", "timestamp": "2026-12-19T12:00:00Z", "date": "2026-12-19", "text": "break",
                         "end_date": "2027-01-03"}
         assert a[1]["end_date"] is None
 

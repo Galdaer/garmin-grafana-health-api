@@ -125,6 +125,7 @@ the size of a day's deviation is judged against ordinary day-to-day variation:
 | `GET /health-data-summary-pdf` | The same as a PDF (needs `GOTENBERG_URL`) |
 | `GET /health-period-comparison` | Sleep score, HRV, resting HR and steps during a period (a note's `date` to `end_date`, or still under way) vs the 28 days before it, each judged as described above. Notes overlapping the window are returned with it |
 | `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement. Optional `end_date` (last day, inclusive) makes a note cover a period |
+| `PATCH /annotation/{id}`, `DELETE /annotation/{id}` | Correct or remove a note, using its `id` from `GET /annotations`. An edit changes only the fields you send; moving a note to another day gives it a new `id` |
 | `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: a drop of 20+ mmHg systolic or 10+ mmHg diastolic on standing (Freeman et al. 2011), and separately whether pulse rose 30+ bpm |
 | `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |
 | `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair (only readings within 15 minutes of each other count as a pair; otherwise just the newest is removed) |

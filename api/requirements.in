@@ -1,0 +1,8 @@
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+requests==2.34.2
+psycopg[binary]==3.3.10
+# R-R extractor only. Same garminconnect version as garmin-grafana, whose
+# token files it reads.
+garminconnect==0.3.22
+fitparse==1.2.0

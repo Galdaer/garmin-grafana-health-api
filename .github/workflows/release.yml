@@ -1,7 +1,8 @@
 name: release
-# On a version tag (v1.2.3): run the tests, then build the API image (also
-# used by the R-R extractor) and the MCP image for amd64 and arm64 and push
-# them to GitHub's container registry as :1.2.3, :1.2 and :latest.
+# On a version tag (v1.2.3): check the tag, run every test, then build the API
+# image (also used by the R-R extractor) and the MCP image for amd64 and arm64
+# and push them to GitHub's container registry as :1.2.3, :1.2 and :latest.
+# To retry a failed release by hand, run this workflow on the tag.
 on:
   push:
     tags: ["v*.*.*"]
@@ -11,21 +12,30 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  check-tag:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-      - run: pip install pytest
-      - run: python -m pytest -q tests
-      # Separately: the unit tests stub out what these need for real.
-      - run: pip install -r api/requirements.txt httpx2
-      - run: python -m pytest -q tests_http
+          fetch-depth: 0
+      - name: The tag must match the app's version and be on main
+        run: |
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Run this on a version tag such as v1.2.3, not $GITHUB_REF"; exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          if ! grep -qF "version=\"$version\"" api/statcheck/web.py; then
+            echo "::error::api/statcheck/web.py doesn't say version $version"; exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME isn't on main"; exit 1
+          fi
+
+  tests:
+    uses: ./.github/workflows/tests.yml
 
   images:
-    needs: test
+    needs: [check-tag, tests]
     runs-on: ubuntu-latest
     permissions:
       contents: read

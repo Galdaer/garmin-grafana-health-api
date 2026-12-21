@@ -113,3 +113,27 @@ def test_annotation_end_date_line_and_list(monkeypatch, captured):
         ("2026-12-19T12:00:00Z", "break", "2027-01-03"), ("2026-12-20T12:00:00Z", "note", None)]
     assert db.list_annotations(timedelta(days=30)) == [("2026-12-01T12:00:00Z", "old note", None)]
     assert captured["queries"][0].startswith("SELECT text, end_date FROM HealthAnnotations")
+
+
+@pytest.mark.parametrize("timestamp, ns", [
+    ("2026-12-19T12:00:00Z", 1797681600_000000000),
+    ("2026-12-19T12:00:00.5Z", 1797681600_500000000),
+    ("2026-12-19T12:00:00.123456789Z", 1797681600_123456789),
+])
+def test_time_to_ns_keeps_every_digit(timestamp, ns):
+    assert db.time_to_ns(timestamp) == ns
+
+
+def test_moving_a_note_writes_the_new_one_before_deleting_the_old(monkeypatch):
+    sent = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(db.requests, "post", lambda url, params=None, data=None, timeout=None: sent.append(data or params["q"]) or Resp())
+    db.update_annotation(5, 9, "note")
+    assert sent == ['HealthAnnotations text="note",end_date="" 9', 'DELETE FROM "HealthAnnotations" WHERE time = 5']
+    sent.clear()
+    db.update_annotation(5, 5, "note", "2026-12-20")
+    assert sent == ['HealthAnnotations text="note",end_date="2026-12-20" 5']

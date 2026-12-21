@@ -80,6 +80,9 @@ def client(monkeypatch, written):
         "list_annotations": lambda since: [("2026-12-01T12:00:00Z", "note", None)],
         "select_rows": lambda *a, **k: [],
         "write_annotation": lambda *a, **k: written.append(a),
+        "get_annotation": lambda ts_ns: ("2026-12-01T12:00:00Z", "note", "2026-12-05") if ts_ns == 1 else None,
+        "update_annotation": lambda *a: written.append(a),
+        "delete_annotation": lambda *a: written.append(a),
         "write_points": lambda *a, **k: written.append(a),
         "delete_point": lambda *a, **k: written.append(a),
     }
@@ -178,3 +181,23 @@ def test_api_key_guards_everything_but_health(client, monkeypatch, written):
 
 def test_trend_compares_28_days_by_default(client):
     assert client.get("/health-trend", params={"metric": "restingHeartRate"}).json()["period_days"] == 28
+
+
+@pytest.mark.parametrize("edit, status, stored", [
+    ({"text": " new "}, 200, (1, 1, "new", "2026-12-05")),
+    ({"end_date": None}, 200, (1, 1, "note", None)),
+    ({"date": "2026-12-01"}, 200, (1, 1, "note", "2026-12-05")),  # the day it is already on
+    ({"date": "2026-12-06"}, 422, None),  # after its end_date
+    ({"text": ""}, 422, None),
+    ({"date": "December 1st"}, 422, None),
+])
+def test_editing_a_note_changes_only_what_is_given(client, written, edit, status, stored):
+    assert client.patch("/annotation/1", json=edit).status_code == status
+    assert written == ([stored] if stored else [])
+
+
+@pytest.mark.parametrize("note_id, status", [("2", 404), ("9" * 19, 404), ("-1", 422), ("1 OR time > 0", 422)])
+def test_unknown_notes_are_left_alone(client, written, note_id, status):
+    assert client.patch(f"/annotation/{note_id}", json={"text": "x"}).status_code == status
+    assert client.delete(f"/annotation/{note_id}").status_code == status
+    assert written == []

@@ -2,6 +2,7 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_call:  # release.yml runs all of this before it publishes
 permissions:
   contents: read
 jobs:
