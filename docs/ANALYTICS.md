@@ -40,9 +40,9 @@ Full request and response schemas are in the live OpenAPI docs at
 | No meaningful change (`stable`, `no_meaningful_difference`) | The 90% confidence interval lies entirely within +/- SWC, so a change that big is ruled out |
 | `inconclusive` | Neither: the days are too few or too variable to tell |
 
-`inconclusive` is the usual answer for a 7-day trend, because a week rarely
-holds enough evidence. Use 28 days or more to see moderate changes, and around
-90 to confirm that nothing changed. Each response includes the interval, for
+Trends compare 28 days by default. `inconclusive` is the usual answer for a
+7-day trend, because a week rarely holds enough evidence. Allow around 90 days
+to confirm that nothing changed. Each response includes the interval, for
 example `change_ci95_low` and `change_ci95_high`.
 
 **Why these rules:**
@@ -84,7 +84,21 @@ true shift of one full SD is found by about 26% of 7-day trends and 75% of
 **Exceptions.** VO2 max keeps fixed thresholds (-1.0 and +1.75 mL/kg/min over
 28 days), because the watch reports it in small weekly steps. Readiness and
 the resting-HR baseline deviation score single days against your baseline, so
-they don't compare averages and aren't affected.
+the size of a day's deviation is judged against ordinary day-to-day variation:
+
+- **Readiness** labels a day only when it is at least 1 SD from your average.
+  That is the rule from the first trial of HRV-guided training, which
+  prescribed easy training or rest when morning HRV fell below the recent mean
+  minus 1 SD
+  ([Kiviniemi et al. 2007](https://doi.org/10.1007/s00421-007-0552-2)).
+  Applying it to a composite of three signals is this project's choice, not a
+  validated score: a review of 14 commercial readiness scores found that few
+  publish evidence for theirs
+  ([Doherty et al. 2025](https://doi.org/10.1515/teb-2025-0001)). Expect a
+  label on roughly one day in four or five. A single day is weak evidence in
+  any case; weekly averages follow training far better
+  ([Plews et al. 2013](https://doi.org/10.1123/ijspp.8.6.688)).
+- **Baseline deviation** needs 1.5 SD on two days running.
 
 ## Endpoints
 
@@ -92,10 +106,10 @@ they don't compare averages and aren't affected.
 |---|---|
 | `GET /health-metric` | One metric over N days: latest, mean, min, max with dates, optional long-window mean |
 | `GET /health-summary` | Snapshot of resting HR, sleep, HRV, stress and VO2 max in one call |
-| `GET /health-trend` | Last N days vs the N days before, as increasing, decreasing, stable or inconclusive (VO2 max uses a 28-day window) |
+| `GET /health-trend` | Last N days (28 by default) vs the N days before, as increasing, decreasing, stable or inconclusive (VO2 max uses a 28-day window) |
 | `GET /health-outliers` | Unusual individual days within a window |
 | `GET /health-correlation` | Pearson correlation between two metrics, with its 95% interval, optionally testing day lags (e.g. stress today vs sleep in 3 days) |
-| `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days, for the latest day that has all three (`is_stale` when that isn't today). HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones |
+| `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days, for the latest day that has all three (`is_stale` when that isn't today). HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones. `well_recovered` or `possible_incomplete_recovery` from 1 SD either way, otherwise `typical` |
 | `GET /health-baseline-deviation` | Whether resting HR has stayed 1.5+ SD above your own baseline for 2+ days in a row, with respiration, steps and sleep score as context. The baseline ends two weeks before the tested days so a slow shift can't hide in it |
 | `GET /health-drift` | Slow, multi-signal change: the last 7 days vs the 60 before, across resting HR, HRV, sleep score, steps and respiration |
 | `GET /health-weekend-pattern` | Weekday vs weekend difference for a metric |

@@ -162,7 +162,16 @@ To reach the server from outside your network, for example as a custom connector
 
 An email matches only if your provider's ID token includes it and marks it verified; some providers leave it out. If you're refused, the server's log shows your subject ID, which you can add to the list instead. `*` lets in everyone your provider can sign in, so use it only with a provider that is yours alone.
 
-`MCP_OIDC_SCOPES` replaces the default scopes (`openid profile email offline_access`); Google needs `openid email profile`, because it rejects `offline_access`. `MCP_OIDC_REDIRECT_URIS` replaces the MCP clients allowed to receive a sign-in, by default Claude and apps on your own computer.
+`MCP_OIDC_SCOPES` replaces the default scopes (`openid profile email offline_access`, without the last for Google, which rejects it). `MCP_OIDC_REDIRECT_URIS` replaces the MCP clients allowed to receive a sign-in, by default Claude and apps on your own computer.
+
+**Testing your provider.** The automated tests sign in through Keycloak and Dex, and Authelia is used daily. Google, Authentik and others haven't been tried. You can test one from your own computer, with no public address or reverse proxy, because providers generally allow `http://localhost`:
+
+1. Add `http://localhost:8012/auth/callback` as a redirect URI on the client you registered.
+2. Set `MCP_PUBLIC_URL=http://localhost:8012` and the other settings in `.env`, then run `docker compose --profile mcp-http up -d`.
+3. Run `npx @modelcontextprotocol/inspector`, choose Streamable HTTP, enter `http://localhost:8012/mcp` and connect. After you sign in, the tools should be listed.
+4. Take your address off `MCP_OIDC_ALLOWED_USERS`, put another there, and restart the server. You should now be refused.
+
+Please [open an issue](https://github.com/Galdaer/stat-check/issues) to say how it went, whichever provider it was.
 
 This protects the MCP server only. To protect the API on port 8011 as well, set `HEALTH_API_KEY` (see [Setup](#setup)).
 
@@ -206,7 +215,22 @@ pip install -r api/requirements.txt httpx2
 python -m pytest -q tests_http
 ```
 
-To check the PostgreSQL backend against your own data, copy your InfluxDB into a scratch PostgreSQL database with garmin-grafana's `influxdb_to_postgres.py --verify`, run one API container per backend with the same `HEALTH_METRICS_TZ`, and compare every endpoint's JSON. Apart from `generated_at`, the only expected difference is annotation timestamps: PostgreSQL keeps microseconds where InfluxDB keeps nanoseconds.
+A third loads the demo data into a real InfluxDB and a real PostgreSQL and checks that every endpoint gives the same answer on both. It makes its own databases and drops them afterwards, but use throwaway servers anyway:
+
+```bash
+docker run -d --rm -p 8086:8086 influxdb:1.8
+docker run -d --rm -p 5432:5432 -e POSTGRES_USER=garmin -e POSTGRES_PASSWORD=test -e POSTGRES_DB=garmin_stats postgres:16-alpine
+POSTGRES_PASSWORD=test python -m pytest -q tests_db
+```
+
+The last one signs in to the MCP server through real identity providers (Keycloak and Dex), which it starts in Docker:
+
+```bash
+pip install -r mcp/requirements.txt
+python -m pytest -q tests_oidc
+```
+
+All four run on every push.
 
 ## Contributing
 

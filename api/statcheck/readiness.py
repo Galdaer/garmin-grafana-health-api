@@ -30,6 +30,11 @@ READINESS_WEIGHT_SLEEP = 1.0
 READINESS_WEIGHT_HRV_WRIST = 0.5
 READINESS_WEIGHT_HRV_CHEST = 1.0
 READINESS_CHEST_MIN_BASELINE = 5
+# How far from your own average a day must be to get a label. One SD is the
+# published rule for acting on a single morning: Kiviniemi et al. (2007)
+# trained easy when HRV fell below the recent mean minus one SD. The 0.5 SD
+# used for averages of many days labels about half of all days.
+READINESS_LABEL_SD = 1.0
 
 
 class ReadinessIndexResponse(BaseModel):
@@ -253,8 +258,9 @@ def get_health_readiness():
     watch's overnight value at weight 0.5 (wrist HRV is unreliable as an
     absolute number), unless that day has a morning chest-strap reading and at
     least 5 earlier ones exist, in which case that ECG lnRMSSD is used at
-    weight 1 (hrv_source says which). readiness_z_score <= -0.5 =
-    possible_incomplete_recovery, >= +0.5 = well_recovered, else typical.
+    weight 1 (hrv_source says which). readiness_z_score <= -1 =
+    possible_incomplete_recovery, >= +1 = well_recovered, else typical (most
+    days). One day says little: check whether the next days agree.
     404s if any metric has no data or no day has all three; 422s if fewer than 2 baseline points."""
     inputs: dict[str, tuple[float, float, bool]] = {}  # metric -> (latest, z, flip_sign)
     baseline_point_counts: dict[str, int] = {}
@@ -325,14 +331,9 @@ def get_health_readiness():
     )
     readiness_z = weighted / (READINESS_WEIGHT_RHR + READINESS_WEIGHT_SLEEP + hrv_weight)
 
-    # Thresholds are the SAME +-0.5 SD Smallest Worthwhile Change convention
-    # used elsewhere in this file (Hopkins 2000), applied to a composite
-    # z-score instead of a percent-change - a z-score IS already in SD
-    # units, so +-0.5 reads directly as "half a personal standard deviation
-    # better/worse than typical."
-    if readiness_z <= -0.5:
+    if readiness_z <= -READINESS_LABEL_SD:
         interpretation: Literal["well_recovered", "typical", "possible_incomplete_recovery"] = "possible_incomplete_recovery"
-    elif readiness_z >= 0.5:
+    elif readiness_z >= READINESS_LABEL_SD:
         interpretation = "well_recovered"
     else:
         interpretation = "typical"

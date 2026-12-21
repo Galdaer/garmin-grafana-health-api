@@ -14,6 +14,7 @@ The HTTP transport has no sign-in unless the MCP_OIDC_* settings are given
 """
 import logging
 import os
+from urllib.parse import urlsplit
 
 API_BASE_URL = os.environ.get("HEALTH_API_URL", "http://health-api:8011")
 # Needed only when the API was given the same HEALTH_API_KEY.
@@ -34,6 +35,11 @@ OIDC_REQUIRED = (
     "MCP_PUBLIC_URL",
 )
 OIDC_DEFAULT_SCOPES = "openid profile email offline_access"
+# Google refuses the offline_access scope. It gives a refresh token, without
+# which users must sign in again every hour, only for these parameters.
+GOOGLE_HOST = "accounts.google.com"
+GOOGLE_SCOPES = "openid profile email"
+GOOGLE_AUTHORIZE_PARAMS = {"access_type": "offline", "prompt": "consent"}
 # Where a sign-in may send its result: Claude's connectors, and MCP clients
 # running on the user's own computer.
 OIDC_DEFAULT_REDIRECTS = (
@@ -71,6 +77,7 @@ def oidc_settings(env) -> dict | None:
     missing = [key for key, value in values.items() if not value]
     if missing:
         raise RuntimeError("Sign-in is only partly configured. Also set: " + ", ".join(missing))
+    google = urlsplit(values["MCP_OIDC_CONFIG_URL"]).hostname == GOOGLE_HOST
     return {
         "allowed_users": _words(values["MCP_OIDC_ALLOWED_USERS"]),
         "proxy": {
@@ -85,7 +92,8 @@ def oidc_settings(env) -> dict | None:
             # invalid_target), and the ID token check doesn't need it.
             "forward_resource": False,
             "required_scopes": ["openid"],
-            "valid_scopes": _words(env.get("MCP_OIDC_SCOPES") or OIDC_DEFAULT_SCOPES),
+            "valid_scopes": _words(env.get("MCP_OIDC_SCOPES") or (GOOGLE_SCOPES if google else OIDC_DEFAULT_SCOPES)),
+            "extra_authorize_params": GOOGLE_AUTHORIZE_PARAMS if google else None,
             "allowed_client_redirect_uris": _words(env.get("MCP_OIDC_REDIRECT_URIS") or OIDC_DEFAULT_REDIRECTS),
         },
     }
@@ -111,10 +119,20 @@ def build_auth(settings: dict):
     from fastmcp.server.auth.oidc_proxy import OIDCProxy
 
     allowed_users = settings["allowed_users"]
+    scopes = settings["proxy"]["valid_scopes"]
 
     class AllowlistOIDCProxy(OIDCProxy):
         """OIDCProxy accepts anyone the provider can sign in, which for a
         public provider such as Google is everyone."""
+
+        async def authorize(self, client, params):
+            """Ask the provider for every configured scope, whatever the
+            client asked for. A client may ask for none or just "openid", and
+            then the provider sends no email to check against the list, and
+            no refresh token."""
+            asked = params.scopes or []
+            params = params.model_copy(update={"scopes": [*asked, *(s for s in scopes if s not in asked)]})
+            return await super().authorize(client, params)
 
         async def load_access_token(self, token: str):
             access = await super().load_access_token(token)

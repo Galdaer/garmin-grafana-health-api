@@ -116,3 +116,13 @@ def test_allowed_users(claims, allowed):
 
 def test_star_allows_everyone_the_provider_does():
     assert server.is_allowed_user({"sub": "anyone"}, ["*"])
+
+
+def test_google_is_asked_for_a_refresh_token_its_own_way():
+    env = dict.fromkeys(server.OIDC_REQUIRED, "x")
+    proxy = server.oidc_settings({**env, "MCP_OIDC_CONFIG_URL": "https://accounts.google.com/.well-known/openid-configuration"})["proxy"]
+    assert proxy["extra_authorize_params"] == {"access_type": "offline", "prompt": "consent"}
+    assert "offline_access" not in proxy["valid_scopes"]
+    other = server.oidc_settings({**env, "MCP_OIDC_CONFIG_URL": "https://accounts.google.com.example.com/x"})["proxy"]
+    assert other["extra_authorize_params"] is None
+    assert "offline_access" in other["valid_scopes"]

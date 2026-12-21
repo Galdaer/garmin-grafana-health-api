@@ -174,3 +174,7 @@ def test_api_key_guards_everything_but_health(client, monkeypatch, written):
     assert client.post("/annotation", json={"text": "x"}).status_code == 401
     assert client.delete("/heart-vitals/last").status_code == 401
     assert written == []
+
+
+def test_trend_compares_28_days_by_default(client):
+    assert client.get("/health-trend", params={"metric": "restingHeartRate"}).json()["period_days"] == 28

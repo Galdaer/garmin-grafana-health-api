@@ -25,3 +25,41 @@ jobs:
           python-version: "3.12"
       - run: pip install -r api/requirements.txt pytest httpx2
       - run: python -m pytest -q tests_http
+
+  # The same demo data in both databases must give the same answers.
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      influxdb:
+        image: influxdb:1.8
+        ports: ["8086:8086"]
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: garmin
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: garmin_stats
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U garmin -d garmin_stats"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r api/requirements.txt pytest httpx2
+      - run: python -m pytest -q tests_db
+        env:
+          POSTGRES_PASSWORD: test
+
+  # Sign in to the MCP server through real identity providers.
+  sign-in:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r mcp/requirements.txt pytest
+      - run: python -m pytest -q tests_oidc

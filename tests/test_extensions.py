@@ -1,6 +1,8 @@
 """Extra metrics with a tag filter or a ratio, the built-in blood-pressure
 metrics, and readiness choosing between wrist and chest-strap HRV."""
 
+import math
+import statistics
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -125,3 +127,28 @@ def test_blood_pressure_metrics_are_built_in():
         "measurement": "HeartVitalsManual", "field": "systolic", "tags": {"posture": "standing"}
     }
     assert api.MEASUREMENT_BY_METRIC["bp_pulse_sitting"] == "HeartVitalsManual"
+
+
+@pytest.mark.parametrize("shift_sd, label", [
+    (0.9, "typical"), (-0.9, "typical"), (1.1, "well_recovered"), (-1.1, "possible_incomplete_recovery"),
+])
+def test_readiness_labels_start_at_one_sd(monkeypatch, shift_sd, label):
+    """Every signal shifted by the same number of its own SDs, so the
+    composite is that number too."""
+    today = datetime.now(ZoneInfo(api.data.LOCAL_TZ)).date()
+
+    def fake_query(metric, measurement, days, offset_days=0):
+        history = [50.0 + (1 if i % 2 else -1) for i in range(30)]
+        better = -1 if metric == "restingHeartRate" else 1
+        if metric == "avgOvernightHrv":  # compared on a log scale
+            logs = [math.log(v) for v in history]
+            latest = math.exp(statistics.mean(logs) + shift_sd * statistics.stdev(logs))
+        else:
+            latest = statistics.mean(history) + better * shift_sd * statistics.stdev(history)
+        return [api.DailyPoint(date=str(today - timedelta(days=30 - i)), value=v) for i, v in enumerate([*history, latest])]
+
+    monkeypatch.setattr(api.data, "query_daily", fake_query)
+    monkeypatch.setattr(api.beats, "collect_morning_hrv", lambda days: [])
+    r = api.get_health_readiness()
+    assert r.readiness_z_score == pytest.approx(shift_sd, abs=0.002)
+    assert r.interpretation == label

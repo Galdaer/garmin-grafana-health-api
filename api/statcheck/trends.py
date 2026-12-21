@@ -135,12 +135,18 @@ VO2_MAX_DECLINE_THRESHOLD = 1.0  # mL/kg/min - smaller/more-sensitive, matches f
 VO2_MAX_IMPROVEMENT_THRESHOLD = 1.75  # mL/kg/min - larger/less-sensitive, matches slower adaptation timescale
 
 
+# A 7-day trend is nearly always "inconclusive": on simulated data it finds a
+# true shift of a full SD about a quarter of the time, a 28-day one three
+# times in four (docs/ANALYTICS.md).
+TREND_DEFAULT_DAYS = 28
+
+
 @app.get("/health-trend", response_model=HealthTrendResponse)
 def get_health_trend(
     metric: MetricName = Query(..., description="Metric field name to query"),
-    period_days: int = Query(7, gt=0, le=365, description="Length of each comparison period, in days"),
+    period_days: int = Query(TREND_DEFAULT_DAYS, gt=0, le=365, description="Length of each comparison period, in days"),
 ):
-    """Window: last `period_days` (default 7) vs the equal window before it.
+    """Window: last `period_days` (default 28) vs the equal window before it.
     Baseline: the previous window. n: `current_point_count` /
     `previous_point_count` (days with data).
 
@@ -149,15 +155,15 @@ def get_health_trend(
     window) AND the 95% confidence interval of the difference
     (change_ci95_low..high) excludes zero. "stable" means a change that big
     has been ruled out. "inconclusive" means the days are too few or too
-    variable to say either; a 7-day trend usually is, so try 28 days or
-    more, and don't describe it as a change or as no change. The interval
+    variable to say either; don't describe it as a change or as no change.
+    Periods shorter than 28 days usually are inconclusive. The interval
     allows for consecutive days being alike. HRV is compared on a log scale.
     Running totals (steps, distance, active calories) end yesterday,
     because today isn't over.
 
-    VO2_max_value is a special case (see VO2_MAX_TREND_WINDOW_DAYS above) -
-    always uses a 28-day window regardless of the requested period_days,
-    and a fixed asymmetric absolute threshold instead of the test above."""
+    VO2_max_value is a special case: always a 28-day window, whatever
+    period_days says, and fixed thresholds (down at -1.0, up at +1.75
+    mL/kg/min) instead of the test above."""
     measurement = MEASUREMENT_BY_METRIC[metric]
 
     requested_period_days: Optional[int] = None
@@ -319,9 +325,10 @@ def get_health_drift():
     (shift_sd_ci95_low..high) excludes zero, labelled worse/better by each
     signal's own direction (RHR and respiration up = worse; HRV, sleep and
     steps down = worse). "inconclusive" = the days can't settle it, which is
-    neither drift nor its absence. Steps (a running daily total) use the 7 complete days ending
-    yesterday, since today's count is partial. multi_signal_worsening is true when 2+ signals drift worse at
-    the same time - a single drifting signal is common and usually benign.
+    neither drift nor its absence. Steps (a running daily total) use the 7
+    complete days ending yesterday, since today's count is partial.
+    multi_signal_worsening is true when 2+ signals drift worse at the same
+    time - a single drifting signal is common and usually benign.
     Signals with < 4 recent or < 20 baseline days report insufficient_data.
     Descriptive only: not a diagnosis, and no notification is sent from it."""
     today = datetime.now(ZoneInfo(data.LOCAL_TZ)).date()
