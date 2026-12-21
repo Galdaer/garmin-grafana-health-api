@@ -1,6 +1,11 @@
 """Extra metrics with a tag filter or a ratio, the built-in blood-pressure
 metrics, and readiness choosing between wrist and chest-strap HRV."""
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
 from conftest import load_api_module
 
 api = load_api_module()
@@ -76,6 +81,43 @@ def test_readiness_keeps_wrist_when_chest_baseline_is_short(monkeypatch):
     short = [_morning(f"2026-11-2{i}", 4.0) for i in range(4)] + [_morning("2026-12-06", 4.2)]
     monkeypatch.setattr(api, "collect_morning_hrv", lambda days: short)
     assert api.get_health_readiness().hrv_source == "wrist_overnight"
+
+
+def _patch_dated_readiness(monkeypatch, last_day_ago):
+    """20 days of each metric, ending last_day_ago[metric] days before today."""
+    today = datetime.now(ZoneInfo(api.LOCAL_TZ)).date()
+
+    def fake_query(metric, measurement, days, offset_days=0):
+        end = today - timedelta(days=last_day_ago.get(metric, 0))
+        return [api.DailyPoint(date=str(end - timedelta(days=19 - i)), value=50.0 + i % 4) for i in range(20)]
+
+    monkeypatch.setattr(api, "query_daily", fake_query)
+    monkeypatch.setattr(api, "collect_morning_hrv", lambda days: [])
+    return today
+
+
+def test_readiness_today_is_not_stale(monkeypatch):
+    today = _patch_dated_readiness(monkeypatch, {})
+    r = api.get_health_readiness()
+    assert r.date == str(today)
+    assert r.is_stale is False and r.data_quality_note is None
+
+
+def test_readiness_uses_one_shared_day_and_says_it_is_old(monkeypatch):
+    today = _patch_dated_readiness(monkeypatch, {"sleepScore": 10})
+    r = api.get_health_readiness()
+    assert r.date == str(today - timedelta(days=10))
+    assert r.is_stale is True
+    assert "sleepScore" in r.data_quality_note and "10 day" in r.data_quality_note
+    # Days after the scored day must not leak into its baseline.
+    assert r.baseline_point_count == 9
+
+
+def test_readiness_without_a_shared_day_404s(monkeypatch):
+    _patch_dated_readiness(monkeypatch, {"sleepScore": 25})
+    with pytest.raises(Exception) as exc_info:
+        api.get_health_readiness()
+    assert getattr(exc_info.value, "status_code", None) == 404
 
 
 def test_blood_pressure_metrics_are_built_in():

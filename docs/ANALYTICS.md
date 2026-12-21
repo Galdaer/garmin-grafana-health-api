@@ -36,7 +36,7 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-trend` | Last N days vs the N days before, judged against SWC (VO2 max uses a 28-day window) |
 | `GET /health-outliers` | Unusual individual days within a window |
 | `GET /health-correlation` | Pearson correlation between two metrics, optionally testing day lags (e.g. stress today vs sleep in 3 days) |
-| `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days. HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones |
+| `GET /health-readiness` | Composite of resting HR, HRV and sleep score, each as a z-score against your previous 30 days, for the latest day that has all three (`is_stale` when that isn't today). HRV is the watch's overnight value at half weight, or a morning chest-strap reading at full weight when there's one today and 5+ earlier ones |
 | `GET /health-baseline-deviation` | Whether resting HR has stayed 1.5+ SD above your own baseline for 2+ days in a row, with respiration, steps and sleep score as context. The baseline ends two weeks before the tested days so a slow shift can't hide in it |
 | `GET /health-drift` | Slow, multi-signal change: the last 7 days vs the 60 before, across resting HR, HRV, sleep score, steps and respiration |
 | `GET /health-weekend-pattern` | Weekday vs weekend difference for a metric |
@@ -46,15 +46,15 @@ Full request and response schemas are in the live OpenAPI docs at
 | `GET /health-threshold-count` | On how many days a metric met your own threshold (e.g. "resting HR at most 55") |
 | `GET /health-active-rest-comparison` | An outcome (e.g. sleep score) on more-active vs less-active days, with an optional next-day lag |
 | `GET /health-lifestyle-effects` | For each Garmin Connect lifestyle-journal behaviour (alcohol, caffeine, fasting, ...), next-night sleep score, HRV and resting HR after "yes" days vs "no" days. Unlogged days count in neither group; thin groups are reported as not analyzable or low-confidence |
-| `GET /health-heart-rate-recovery` | Heart rate drop after peak effort in a recorded activity, using the post-peak window actually captured |
+| `GET /health-heart-rate-recovery` | Heart rate drop 60 seconds after peak effort in a recorded activity, or over the shorter window captured if the recording ends sooner |
 | `GET /health-was-active-recently` | Whether a recorded activity overlaps the last N minutes (useful for home-automation rules) |
 | `GET /health-data-summary` | Markdown document: daily table, trend and outlier summary, methodology notes |
 | `GET /health-data-summary-pdf` | The same as a PDF (needs `GOTENBERG_URL`) |
 | `GET /health-period-comparison` | Sleep score, HRV, resting HR and steps during a period (a note's `date` to `end_date`, or still under way) vs the 28 days before it, each judged against the baseline's Smallest Worthwhile Change. Notes overlapping the window are returned with it |
 | `POST /annotation`, `GET /annotations` | Log and list context notes ("travel week") in a `HealthAnnotations` measurement. Optional `end_date` (last day, inclusive) makes a note cover a period |
-| `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: systolic drop of 20+ mmHg or pulse rise of 30+ bpm on standing (Freeman et al. 2011) |
+| `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: a drop of 20+ mmHg systolic or 10+ mmHg diastolic on standing (Freeman et al. 2011), and separately whether pulse rose 30+ bpm |
 | `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |
-| `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair |
+| `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair (only readings within 15 minutes of each other count as a pair; otherwise just the newest is removed) |
 | `GET /health-morning-hrv` | lnRMSSD from short seated chest-strap recordings each morning, with the 7-day mean and CV once there are 3+ readings that week (Plews et al. 2014). Needs the R-R extractor |
 | `GET /health-sample-entropy` | Sample Entropy (Richman & Moorman 2000) of an activity's artifact-corrected R-R intervals. Needs the R-R extractor |
 | `GET /health-dfa-alpha1` | DFA alpha1 over the whole activity and in rolling 2-minute windows, with the first sustained crossing of 0.75 as a personal aerobic-threshold estimate. Needs the R-R extractor |

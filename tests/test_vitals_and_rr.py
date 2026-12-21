@@ -13,8 +13,9 @@ api = load_api_module()
 class TestOrthostaticCheck:
     """Golden values from a real logged pair: sitting 125/78 pulse 73,
     standing 118/76 pulse 88, 2 minutes apart -
-    systolic dropped 7 mmHg, pulse rose 15 bpm, correctly below both
-    orthostatic hypotension thresholds (>=20mmHg drop or >=30bpm rise)."""
+    systolic dropped 7 mmHg, diastolic 2, pulse rose 15 bpm: below the
+    hypotension thresholds (20 systolic / 10 diastolic) and the separate
+    30 bpm pulse-rise threshold."""
 
     def _patch_query(self, monkeypatch, series_values):
         def fake_select(measurement, columns, tags=None, start_ns=None, end_ns=None, **_kw):
@@ -33,7 +34,7 @@ class TestOrthostaticCheck:
         sitting_ns = int(sitting_ts.timestamp() * 1_000_000_000)
 
         self._patch_query(monkeypatch, [[sitting_ns, 125, 78, 73]])
-        oc = api.compute_orthostatic_check("standing", 118, 88, standing_ts)
+        oc = api.compute_orthostatic_check("standing", 118, 76, 88, standing_ts)
 
         assert oc.paired_reading_found
         assert oc.minutes_apart == pytest.approx(2.0)
@@ -50,7 +51,7 @@ class TestOrthostaticCheck:
         standing_ns = int(standing_ts.timestamp() * 1_000_000_000)
 
         self._patch_query(monkeypatch, [[standing_ns, 118, 76, 88]])
-        oc = api.compute_orthostatic_check("sitting", 125, 73, sitting_ts)
+        oc = api.compute_orthostatic_check("sitting", 125, 78, 73, sitting_ts)
 
         assert oc.systolic_delta == pytest.approx(-7.0)
         assert oc.pulse_delta == pytest.approx(15.0)
@@ -61,23 +62,44 @@ class TestOrthostaticCheck:
         sitting_ns = int(sitting_ts.timestamp() * 1_000_000_000)
 
         self._patch_query(monkeypatch, [[sitting_ns, 120, 80, 72]])
-        oc = api.compute_orthostatic_check("standing", 95, 105, standing_ts)  # -25 systolic, +33 pulse
+        oc = api.compute_orthostatic_check("standing", 95, 75, 105, standing_ts)  # -25 systolic, +33 pulse
         assert oc.is_orthostatic_hypotension is True
 
-    def test_pulse_rise_alone_flags_hypotension(self, monkeypatch):
-        # Systolic barely moves but pulse rise alone crosses the threshold -
-        # the check is an OR, either criterion independently qualifies.
+    def _standing_after_sitting(self, monkeypatch, sitting, standing):
         sitting_ts = datetime(2026, 7, 7, 0, 0, 0, tzinfo=timezone.utc)
-        standing_ts = datetime(2026, 7, 7, 0, 2, 0, tzinfo=timezone.utc)
-        sitting_ns = int(sitting_ts.timestamp() * 1_000_000_000)
+        self._patch_query(monkeypatch, [[int(sitting_ts.timestamp() * 1_000_000_000), *sitting]])
+        return api.compute_orthostatic_check("standing", *standing, sitting_ts + timedelta(minutes=2))
 
-        self._patch_query(monkeypatch, [[sitting_ns, 120, 80, 70]])
-        oc = api.compute_orthostatic_check("standing", 118, 105, standing_ts)  # -2 systolic, +35 pulse
+    def test_pulse_rise_alone_is_not_hypotension(self, monkeypatch):
+        # Blood pressure went UP; only the pulse crosses its threshold.
+        oc = self._standing_after_sitting(monkeypatch, (120, 80, 60), (125, 82, 95))
+        assert oc.is_orthostatic_hypotension is False
+        assert oc.is_postural_pulse_rise is True
+
+    def test_diastolic_drop_alone_flags_hypotension(self, monkeypatch):
+        oc = self._standing_after_sitting(monkeypatch, (120, 80, 70), (112, 70, 78))
+        assert oc.diastolic_delta == pytest.approx(-10.0)
         assert oc.is_orthostatic_hypotension is True
+        assert oc.is_postural_pulse_rise is False
+
+    def test_history_counts_the_two_findings_separately(self, monkeypatch):
+        t0 = int(datetime(2026, 7, 7, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+        rows = [
+            {"time_ns": t0, "posture": "sitting", "systolic": 120, "diastolic": 80, "pulse": 60},
+            {"time_ns": t0 + 120 * 10**9, "posture": "standing", "systolic": 125, "diastolic": 82, "pulse": 95},
+        ]
+
+        def fake_select(measurement, columns, tags=None, start_ns=None, end_ns=None, **_kw):
+            return [r for r in rows if not tags or r["posture"] == tags["posture"]]
+
+        monkeypatch.setattr(api.db, "select_rows", fake_select)
+        h = api.get_heart_vitals_history(days=7)
+        assert h.orthostatic_hypotension_flagged_count == 0
+        assert h.postural_pulse_rise_flagged_count == 1
 
     def test_no_pair_within_window(self, monkeypatch):
         self._patch_query(monkeypatch, [])
-        oc = api.compute_orthostatic_check("sitting", 120, 72, datetime.now(timezone.utc))
+        oc = api.compute_orthostatic_check("sitting", 120, 80, 72, datetime.now(timezone.utc))
         assert oc.paired_reading_found is False
         assert oc.is_orthostatic_hypotension is None
         assert "No standing reading" in oc.note
@@ -86,7 +108,7 @@ class TestOrthostaticCheck:
         now = datetime.now(timezone.utc)
         sitting_ns = int((now - timedelta(minutes=40)).timestamp() * 1_000_000_000)
         self._patch_query(monkeypatch, [[sitting_ns, 120, 80, 70]])
-        oc = api.compute_orthostatic_check("standing", 90, 110, now)
+        oc = api.compute_orthostatic_check("standing", 90, 60, 110, now)
         assert oc.paired_reading_found is False
 
     def test_database_down_means_no_pair(self, monkeypatch):
@@ -94,7 +116,7 @@ class TestOrthostaticCheck:
             raise api.db.DatabaseError("query", RuntimeError("down"))
 
         monkeypatch.setattr(api.db, "select_rows", down)
-        oc = api.compute_orthostatic_check("standing", 118, 88, datetime.now(timezone.utc))
+        oc = api.compute_orthostatic_check("standing", 118, 76, 88, datetime.now(timezone.utc))
         assert oc.paired_reading_found is False
 
 
@@ -191,6 +213,20 @@ class TestDeleteHeartVitals:
         assert len(r.deleted) == 1
         assert r.deleted[0].posture == "sitting"
         assert len(calls) == 1
+
+    @pytest.mark.parametrize("minutes_apart, expected", [
+        (2, ["sitting", "standing"]),
+        (90 * 24 * 60, ["standing"]),  # not one session: the old sitting reading stays
+    ])
+    def test_delete_pair_only_deletes_one_session(self, monkeypatch, minutes_apart, expected):
+        now_ns = 1751848800000000000
+        times = {"standing": now_ns, "sitting": now_ns - minutes_apart * 60 * 10**9}
+        calls = []
+        monkeypatch.setattr(api, "_find_most_recent_heart_vitals", lambda posture=None: {
+            "time_ns": times[posture], "posture": posture, "systolic": 120.0, "diastolic": 80.0, "pulse": 72.0})
+        monkeypatch.setattr(api, "_delete_heart_vitals_point", lambda t, posture: calls.append(posture))
+        r = api.delete_last_heart_vitals_pair()
+        assert calls == expected == [d.posture for d in r.deleted]
 
     def test_find_and_delete_use_exact_time(self, monkeypatch):
         deleted = []
@@ -362,3 +398,31 @@ class TestRRStorage:
         late, early = datetime(2026, 12, 2, tzinfo=timezone.utc), datetime(2026, 12, 1, tzinfo=timezone.utc)
         monkeypatch.setattr(api.db, "tag_summaries", lambda *a: {"2": (late, 240, 240.0), "1": (early, 200, 230.0)})
         assert [a[0] for a in api._rr_activity_summaries(30)] == ["1", "2"]
+
+
+class TestHeartRateRecovery:
+    def _run(self, monkeypatch, hr_by_second):
+        t0 = datetime(2026, 7, 7, 12, tzinfo=timezone.utc)
+        points = [(t0 + timedelta(seconds=s), float(v)) for s, v in hr_by_second]
+        monkeypatch.setattr(api.db, "tag_value_exists", lambda *a: True)
+        monkeypatch.setattr(api.db, "series", lambda *a, **k: points)
+        return api.get_health_heart_rate_recovery(activity_id="1")
+
+    def test_long_cooldown_is_measured_at_60s(self, monkeypatch):
+        # 2 bpm lower after 60 s, 80 bpm lower 40 minutes later.
+        r = self._run(monkeypatch, [(s, 180 - s / 30) for s in range(0, 2401)])
+        assert r.hr_drop == pytest.approx(2.0)
+        assert r.seconds_of_recovery_captured == 60 and r.is_full_60s_window
+
+    def test_short_tail_is_partial(self, monkeypatch):
+        r = self._run(monkeypatch, [(s, 180 - s) for s in range(0, 31)])
+        assert (r.hr_drop, r.seconds_of_recovery_captured, r.is_full_60s_window) == (30.0, 30, False)
+
+    def test_recovery_starts_at_the_end_of_a_peak_plateau(self, monkeypatch):
+        r = self._run(monkeypatch, [(s, 180 if s <= 100 else 180 - (s - 100) / 2) for s in range(0, 200)])
+        assert r.hr_drop == pytest.approx(30.0)
+
+    def test_gap_after_peak_is_not_called_60s(self, monkeypatch):
+        with pytest.raises(Exception) as exc_info:
+            self._run(monkeypatch, [(0, 180), (5, 178), (300, 100)])
+        assert getattr(exc_info.value, "status_code", None) == 422

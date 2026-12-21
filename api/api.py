@@ -629,6 +629,9 @@ class ReadinessIndexResponse(BaseModel):
     hrv_weight: float = READINESS_WEIGHT_HRV_WRIST
     wrist_hrv_value: Optional[float] = None
     wrist_hrv_z_score: Optional[float] = None
+    # True when `date` isn't today, so the score describes an earlier day.
+    is_stale: bool = False
+    data_quality_note: Optional[str] = None
 
 
 def _zscore_against_baseline(latest_value: float, baseline_values: list[float], log_transform: bool = False) -> float:
@@ -965,37 +968,51 @@ def get_health_drift():
 
 @app.get("/health-readiness", response_model=ReadinessIndexResponse)
 def get_health_readiness():
-    """Composite recovery-readiness score for the latest day: a WEIGHTED mean
-    of z-scores for resting HR (weight 1, sign flipped so lower = better),
+    """Composite recovery-readiness score for the latest day that has ALL of
+    resting HR, HRV and sleep score (`date`; is_stale is true and
+    data_quality_note says why when that isn't today): a WEIGHTED mean of z-scores for resting HR (weight 1, sign flipped so lower = better),
     sleep score (weight 1) and HRV, each against that metric's own previous
-    30 days (today excluded; baseline_point_count = smallest n). HRV is the
+    30 days (the scored day excluded; baseline_point_count = smallest n). HRV is the
     watch's overnight value at weight 0.5 (wrist HRV is unreliable as an
-    absolute number), unless today has a morning chest-strap reading and at
+    absolute number), unless that day has a morning chest-strap reading and at
     least 5 earlier ones exist, in which case that ECG lnRMSSD is used at
     weight 1 (hrv_source says which). readiness_z_score <= -0.5 =
     possible_incomplete_recovery, >= +0.5 = well_recovered, else typical.
-    404s if any metric has no data; 422s if fewer than 2 baseline points."""
+    404s if any metric has no data or no day has all three; 422s if fewer than 2 baseline points."""
     inputs: dict[str, tuple[float, float, bool]] = {}  # metric -> (latest, z, flip_sign)
     baseline_point_counts: dict[str, int] = {}
-    latest_date: Optional[str] = None
-
-    for metric, flip_sign, log_transform in (
+    signals = (
         ("restingHeartRate", True, False),
         ("avgOvernightHrv", False, True),
         ("sleepScore", False, False),
-    ):
-        measurement = MEASUREMENT_BY_METRIC[metric]
-        points = query_daily(metric, measurement, READINESS_BASELINE_DAYS + 1)
-        if not points:
+    )
+
+    points_by_metric: dict[str, list[DailyPoint]] = {}
+    for metric, _, _ in signals:
+        points_by_metric[metric] = query_daily(metric, MEASUREMENT_BY_METRIC[metric], READINESS_BASELINE_DAYS + 1)
+        if not points_by_metric[metric]:
             raise HTTPException(status_code=404, detail=f"No data found for {metric} - can't compute readiness without it.")
 
-        latest = points[-1]
-        baseline_points = points[:-1]
+    # Score one day only. Taking each metric's own latest value would mix
+    # days when one of them stops syncing, e.g. today's resting HR with a
+    # sleep score from last week.
+    shared_dates = set.intersection(*({p.date for p in points} for points in points_by_metric.values()))
+    if not shared_dates:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No day in the last {READINESS_BASELINE_DAYS} has all of " + ", ".join(points_by_metric) + ".",
+        )
+    latest_date = max(shared_dates)
+
+    for metric, flip_sign, log_transform in signals:
+        points = points_by_metric[metric]
+        latest = next(p for p in points if p.date == latest_date)
+        baseline_points = [p for p in points if p.date < latest_date]
         if len(baseline_points) < 2:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Only {len(baseline_points)} baseline point(s) for {metric} (excluding today) - "
+                    f"Only {len(baseline_points)} baseline point(s) for {metric} before {latest_date} - "
                     "need at least 2 to compute a meaningful baseline."
                 ),
             )
@@ -1005,11 +1022,6 @@ def get_health_readiness():
             z = -z
         inputs[metric] = (latest.value, z, flip_sign)
         baseline_point_counts[metric] = len(baseline_points)
-        # All three should share the same latest date in the normal case
-        # (same-night Garmin sync) - if they don't, report whichever is
-        # latest rather than picking one arbitrarily.
-        if latest_date is None or latest.date > latest_date:
-            latest_date = latest.date
 
     wrist_hrv_value, wrist_hrv_z, _ = inputs["avgOvernightHrv"]
     hrv_value, hrv_z = wrist_hrv_value, wrist_hrv_z
@@ -1020,7 +1032,7 @@ def get_health_readiness():
     except (HTTPException, db.DatabaseError):
         morning = []  # R-R data unavailable - fall back to wrist HRV, never fail readiness
     today_reading = next((r for r in morning if r.date == latest_date), None)
-    chest_baseline = [r.ln_rmssd for r in morning if r.date != latest_date and r.ln_rmssd is not None]
+    chest_baseline = [r.ln_rmssd for r in morning if r.date < latest_date and r.ln_rmssd is not None]
     if today_reading is not None and today_reading.ln_rmssd is not None \
             and len(chest_baseline) >= READINESS_CHEST_MIN_BASELINE:
         hrv_z = _zscore_against_baseline(today_reading.ln_rmssd, chest_baseline)  # already log
@@ -1048,6 +1060,15 @@ def get_health_readiness():
     else:
         interpretation = "typical"
 
+    today = datetime.now(ZoneInfo(LOCAL_TZ)).date()
+    age_days = (today - datetime.strptime(latest_date, "%Y-%m-%d").date()).days
+    quality_note: Optional[str] = None
+    if age_days > 0:
+        missing = [m for m, points in points_by_metric.items() if points[-1].date < str(today)]
+        quality_note = f"This is readiness for {latest_date}, {age_days} day(s) ago, not today."
+        if missing:
+            quality_note += " No reading yet today for: " + ", ".join(missing) + "."
+
     return ReadinessIndexResponse(
         date=latest_date,
         readiness_z_score=round(readiness_z, 3),
@@ -1064,6 +1085,8 @@ def get_health_readiness():
         hrv_weight=hrv_weight,
         wrist_hrv_value=wrist_hrv_value,
         wrist_hrv_z_score=round(wrist_hrv_z, 3),
+        is_stale=age_days > 0,
+        data_quality_note=quality_note,
     )
 
 
@@ -2205,6 +2228,11 @@ def get_health_body_battery_cycle(
 # elapsed seconds stated explicitly. Recording an extra 60-90s of standing
 # rest before stopping a future activity (a behavior change, not a
 # software fix) is what would give this a full 60s window going forward.
+# Recovery is the drop at 60s after the peak, so a long cooldown (or a second
+# effort) after the peak doesn't inflate it. A reading within the tolerance
+# counts as the 60s one, because watches can record every few seconds.
+HRR_TARGET_SECONDS = 60
+HRR_TARGET_TOLERANCE_SECONDS = 5
 HRR_MIN_RECOVERY_SECONDS = 20  # too short a captured window isn't a meaningful recovery measurement at all
 
 
@@ -2225,13 +2253,14 @@ def get_health_heart_rate_recovery(
         None, description="Specific ActivityID to analyze - defaults to the most recent recorded activity with HR data"
     ),
 ):
-    """Computes heart rate recovery from peak HR to the lowest HR reached
-    before the recorded activity ends, using real per-second HeartRate
+    """Computes heart rate recovery: the drop from peak HR to the reading 60s
+    later, or to the last one captured if the recording ends sooner, using real per-second HeartRate
     data from the ActivityGPS measurement (populated by
     garmin-fetch-data's FIT file parsing for recorded activities). See the
     module comment above for why this reports the ACTUAL recovery window
     captured (which may be less than 60s) rather than assuming a fixed
-    window. 404s if no ActivityGPS data exists at all, or for the
+    window. The recording doesn't say when exercise stopped, so a peak in the
+    middle of a session understates recovery. 404s if no ActivityGPS data exists at all, or for the
     requested activity_id specifically."""
     if activity_id:
         if not db.tag_value_exists("ActivityGPS", "ActivityID", activity_id):
@@ -2247,10 +2276,15 @@ def get_health_heart_rate_recovery(
     if not points:
         raise HTTPException(status_code=404, detail=f"No HeartRate data found for activity_id={target_id}.")
 
-    peak_time, peak_hr = max(points, key=lambda p: p[1])
-    tail = [(t, v) for t, v in points if t >= peak_time]
-    recovery_time, recovery_hr = min(tail, key=lambda p: p[1])
-    seconds_captured = (recovery_time - peak_time).total_seconds()
+    peak_hr = max(v for _, v in points)
+    # The last reading at the peak: recovery starts when HR leaves it.
+    peak_time = max(t for t, v in points if v == peak_hr)
+    tail = [
+        (seconds, v)
+        for seconds, v in (((t - peak_time).total_seconds(), v) for t, v in points)
+        if 0 <= seconds <= HRR_TARGET_SECONDS + HRR_TARGET_TOLERANCE_SECONDS
+    ]
+    seconds_captured, recovery_hr = min(tail, key=lambda p: abs(p[0] - HRR_TARGET_SECONDS))
 
     if seconds_captured < HRR_MIN_RECOVERY_SECONDS:
         raise HTTPException(
@@ -2263,13 +2297,13 @@ def get_health_heart_rate_recovery(
         )
 
     hr_drop = round(peak_hr - recovery_hr, 1)
-    is_full_60s = seconds_captured >= 60
+    is_full_60s = seconds_captured >= HRR_TARGET_SECONDS - HRR_TARGET_TOLERANCE_SECONDS
 
     if is_full_60s:
-        note = f"a full 60+ second recovery window was captured ({seconds_captured:.0f}s)"
+        note = f"measured {seconds_captured:.0f}s after the peak; if you kept exercising after it, this understates recovery"
     else:
         note = (
-            f"only {seconds_captured:.0f}s of recovery was captured before the activity recording ended - "
+            f"only {seconds_captured:.0f}s of recovery was captured after the peak - "
             "this is a partial window, not the standard 60-second measurement"
         )
     interpretation = f"Heart rate dropped {hr_drop:.0f} bpm from peak ({peak_hr:.0f}) - {note}."
@@ -3104,8 +3138,10 @@ class OrthostaticCheck(BaseModel):
     paired_timestamp: Optional[str] = None
     minutes_apart: Optional[float] = None
     systolic_delta: Optional[float] = None
+    diastolic_delta: Optional[float] = None
     pulse_delta: Optional[float] = None
-    is_orthostatic_hypotension: Optional[bool] = None
+    is_orthostatic_hypotension: Optional[bool] = None  # blood pressure only
+    is_postural_pulse_rise: Optional[bool] = None  # a separate finding, with or without a BP drop
     note: Optional[str] = None
 
 
@@ -3125,15 +3161,18 @@ class HeartVitalsResponse(BaseModel):
     single_reading_category: BPCategory
 
 
-# Standard clinical thresholds for orthostatic hypotension (Freeman et al.
-# 2011 consensus statement): a systolic BP drop of >=20 mmHg OR a heart
-# rate rise of >=30 bpm within ~3 minutes of standing. Since readings here
-# are manually logged (not continuous monitoring), ORTHOSTATIC_PAIR_WINDOW_MINUTES
+# Orthostatic hypotension (Freeman et al. 2011 consensus statement): a drop
+# of >=20 mmHg systolic OR >=10 mmHg diastolic within 3 minutes of standing.
+# A pulse rise of >=30 bpm is a different finding (the statement uses it for
+# postural tachycardia), so it is reported on its own and never as
+# hypotension. Since readings here are manually logged (not continuous
+# monitoring), ORTHOSTATIC_PAIR_WINDOW_MINUTES
 # is deliberately more forgiving than the clinical ~3-minute test window -
 # it's the cutoff for treating two manually-logged readings as "the same
 # measurement session" at all, not a claim that this replicates the formal
 # clinical test protocol.
 ORTHOSTATIC_SYSTOLIC_DROP_THRESHOLD = 20
+ORTHOSTATIC_DIASTOLIC_DROP_THRESHOLD = 10
 ORTHOSTATIC_PULSE_RISE_THRESHOLD = 30
 ORTHOSTATIC_PAIR_WINDOW_MINUTES = 15
 
@@ -3180,7 +3219,9 @@ def find_paired_heart_vitals_reading(posture: str, ts: datetime) -> Optional[dic
     return best
 
 
-def compute_orthostatic_check(posture: str, systolic: float, pulse: float, ts: datetime) -> OrthostaticCheck:
+def compute_orthostatic_check(
+    posture: str, systolic: float, diastolic: float, pulse: float, ts: datetime
+) -> OrthostaticCheck:
     paired = find_paired_heart_vitals_reading(posture, ts)
     if paired is None:
         return OrthostaticCheck(
@@ -3195,15 +3236,18 @@ def compute_orthostatic_check(posture: str, systolic: float, pulse: float, ts: d
     # pulse delta, matching the clinical convention.
     if posture == "sitting":
         systolic_delta = paired["systolic"] - systolic
+        diastolic_delta = paired["diastolic"] - diastolic
         pulse_delta = paired["pulse"] - pulse
     else:
         systolic_delta = systolic - paired["systolic"]
+        diastolic_delta = diastolic - paired["diastolic"]
         pulse_delta = pulse - paired["pulse"]
 
     is_orthostatic = (
         systolic_delta <= -ORTHOSTATIC_SYSTOLIC_DROP_THRESHOLD
-        or pulse_delta >= ORTHOSTATIC_PULSE_RISE_THRESHOLD
+        or diastolic_delta <= -ORTHOSTATIC_DIASTOLIC_DROP_THRESHOLD
     )
+    is_pulse_rise = pulse_delta >= ORTHOSTATIC_PULSE_RISE_THRESHOLD
 
     return OrthostaticCheck(
         paired_reading_found=True,
@@ -3211,13 +3255,20 @@ def compute_orthostatic_check(posture: str, systolic: float, pulse: float, ts: d
         paired_timestamp=paired["timestamp"],
         minutes_apart=minutes_apart,
         systolic_delta=round(systolic_delta, 1),
+        diastolic_delta=round(diastolic_delta, 1),
         pulse_delta=round(pulse_delta, 1),
         is_orthostatic_hypotension=is_orthostatic,
+        is_postural_pulse_rise=is_pulse_rise,
         note=(
-            f"Systolic {'dropped' if systolic_delta < 0 else 'rose'} {abs(systolic_delta):.0f} mmHg and pulse "
-            f"{'rose' if pulse_delta > 0 else 'dropped'} {abs(pulse_delta):.0f} bpm on standing "
-            f"({'meets' if is_orthostatic else 'below'} the orthostatic hypotension threshold of "
-            f"≥20mmHg systolic drop or ≥30bpm pulse rise)."
+            f"On standing, systolic changed by {systolic_delta:+.0f} mmHg, diastolic by {diastolic_delta:+.0f} mmHg "
+            f"and pulse by {pulse_delta:+.0f} bpm. Blood pressure {'meets' if is_orthostatic else 'is below'} the "
+            f"orthostatic hypotension threshold (a drop of {ORTHOSTATIC_SYSTOLIC_DROP_THRESHOLD}+ systolic or "
+            f"{ORTHOSTATIC_DIASTOLIC_DROP_THRESHOLD}+ diastolic)."
+            + (
+                f" The pulse rise reaches {ORTHOSTATIC_PULSE_RISE_THRESHOLD} bpm, a separate finding worth mentioning "
+                "to a clinician if it keeps happening or you feel lightheaded."
+                if is_pulse_rise else ""
+            )
         ),
     )
 
@@ -3253,7 +3304,7 @@ def log_heart_vitals(req: HeartVitalsRequest):
           {"systolic": float(req.systolic), "diastolic": float(req.diastolic), "pulse": float(req.pulse)})],
     )
 
-    orthostatic_check = compute_orthostatic_check(req.posture, req.systolic, req.pulse, ts)
+    orthostatic_check = compute_orthostatic_check(req.posture, req.systolic, req.diastolic, req.pulse, ts)
 
     return HeartVitalsResponse(
         success=True,
@@ -3283,6 +3334,7 @@ class HeartVitalsHistoryResponse(BaseModel):
     days: int
     readings: list[HeartVitalsHistoryEntry]
     orthostatic_hypotension_flagged_count: int
+    postural_pulse_rise_flagged_count: int
     # The clinically-meaningful signal per AHA/AMA home-monitoring guidance
     # (mean of readings over the window, not a single reading) - one
     # category per posture, keyed "sitting"/"standing". None if a posture
@@ -3307,15 +3359,18 @@ def get_heart_vitals_history(
     rows = db.select_rows(BP_MEASUREMENT, ["posture", "systolic", "diastolic", "pulse"], since=timedelta(days=days))
     readings = []
     flagged_count = 0
+    pulse_rise_count = 0
     values_by_posture: dict[str, list[tuple[float, float]]] = {"sitting": [], "standing": []}
     if rows:
         for row in rows:
             time_ns, posture = row["time_ns"], row["posture"]
             systolic, diastolic, pulse = row["systolic"], row["diastolic"], row["pulse"]
             ts = datetime.fromtimestamp(time_ns / 1_000_000_000, tz=timezone.utc)
-            oc = compute_orthostatic_check(posture, systolic, pulse, ts)
+            oc = compute_orthostatic_check(posture, systolic, diastolic, pulse, ts)
             if oc.is_orthostatic_hypotension:
                 flagged_count += 1
+            if oc.is_postural_pulse_rise:
+                pulse_rise_count += 1
             values_by_posture.setdefault(posture, []).append((systolic, diastolic))
             readings.append(
                 HeartVitalsHistoryEntry(
@@ -3352,6 +3407,7 @@ def get_heart_vitals_history(
         days=days,
         readings=readings,
         orthostatic_hypotension_flagged_count=flagged_count // 2,
+        postural_pulse_rise_flagged_count=pulse_rise_count // 2,
         rolling_avg_category_by_posture=rolling_avg_category_by_posture,
         rolling_avg_systolic_by_posture=rolling_avg_systolic_by_posture,
         rolling_avg_diastolic_by_posture=rolling_avg_diastolic_by_posture,
@@ -3421,21 +3477,26 @@ def delete_last_heart_vitals(
 
 @app.delete("/heart-vitals/last-pair", response_model=DeleteHeartVitalsResponse)
 def delete_last_heart_vitals_pair():
-    """Deletes the most recent sitting reading AND the most recent standing
-    reading together - for correcting an entire mis-logged session ("remove
-    last pair of readings") rather than deleting each posture one at a
-    time. Deletes whichever of the two exist (e.g. if only a sitting
-    reading was logged so far, deletes just that one)."""
+    """Deletes the most recent measurement session - for correcting an entire
+    mis-logged session ("remove last pair of readings") rather than deleting
+    each posture one at a time. That is the newest reading, plus the newest
+    one of the other posture only if the two were taken within
+    ORTHOSTATIC_PAIR_WINDOW_MINUTES of each other. If the newest reading has
+    no partner that close, only that one is deleted."""
     sitting = _find_most_recent_heart_vitals("sitting")
     standing = _find_most_recent_heart_vitals("standing")
 
     if sitting is None and standing is None:
         raise HTTPException(status_code=404, detail="No readings found to delete.")
 
+    found_readings = [found for found in (sitting, standing) if found is not None]
+    newest_ns = max(found["time_ns"] for found in found_readings)
+    window_ns = ORTHOSTATIC_PAIR_WINDOW_MINUTES * 60 * 1_000_000_000
+
     deleted = []
-    for found in (sitting, standing):
-        if found is None:
-            continue
+    for found in found_readings:
+        if newest_ns - found["time_ns"] > window_ns:
+            continue  # from an earlier session, not part of this pair
         _delete_heart_vitals_point(found["time_ns"], found["posture"])
         ts = datetime.fromtimestamp(found["time_ns"] / 1_000_000_000, tz=timezone.utc)
         deleted.append(
