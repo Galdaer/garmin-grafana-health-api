@@ -1,6 +1,8 @@
 """Blood-pressure logging and the chest-strap R-R analysis (morning HRV,
 artifact correction, DFA alpha1)."""
 
+import math
+import random
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -345,7 +347,44 @@ class TestMorningHrv:
     def test_too_short_skipped(self):
         rr = [1.0] * 100  # 100 s total -> only 40 s after the first minute
         rmssd, _, _, reason = api.compute_morning_rmssd(rr)
-        assert rmssd is None and "after the first minute" in reason
+        assert rmssd is None and "without the first minute" in reason
+
+    @staticmethod
+    def breathing(swing, beats=260):
+        """A calm heart: intervals rise and fall with each breath, a little unevenly."""
+        rng = random.Random(4)
+        return [1.04 + swing * math.sin(i * 1.45) + rng.gauss(0, 0.008) for i in range(beats)]
+
+    def test_deep_breathing_is_not_misread(self):
+        rr = self.breathing(0.13)
+        assert sum(api.correct_rr_artifacts(rr)[1]) > 0.2 * len(rr)  # the exercise rule throws it out
+        rmssd, _, pct, reason = api.compute_morning_rmssd(rr)
+        assert reason is None and pct < 2 and rmssd > 100
+
+    @pytest.mark.parametrize("swing", [0.01, 0.06, 0.13])
+    def test_a_missed_extra_and_early_beat_are_left_out(self, swing):
+        clean = self.breathing(swing)
+        rr = list(clean)
+        rr[200] += 0.25
+        rr[201] -= 0.25  # late beat
+        rr[150:151] = [0.4, rr[150] - 0.4]  # extra beat
+        rr[100:102] = [rr[100] + rr[101]]  # missed beat
+        want = api.compute_morning_rmssd(clean)[0]
+        rmssd, _, pct, reason = api.compute_morning_rmssd(rr)
+        assert reason is None and 0 < pct <= 5
+        assert rmssd == pytest.approx(want, rel=0.08)
+
+    def test_a_noisy_recording_is_skipped(self):
+        rr = self.breathing(0.09)
+        for i in range(70, 240, 9):
+            rr[i] *= 1.9
+        rmssd, _, pct, reason = api.compute_morning_rmssd(rr)
+        assert rmssd is None and pct > 5 and "misread" in reason
+
+    def test_a_disturbed_ending_does_not_count(self):
+        rr = self.breathing(0.03)
+        want = api.compute_morning_rmssd(rr)[0]
+        assert api.compute_morning_rmssd(rr[:-6] + [0.5, 1.6, 0.4, 1.7, 0.3, 0.8])[0] == pytest.approx(want, rel=0.03)
 
     def test_filters_and_weekly_gate(self, monkeypatch):
         from datetime import datetime as dt, timedelta as td, timezone as tz

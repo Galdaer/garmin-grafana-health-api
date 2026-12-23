@@ -151,6 +151,7 @@ MORNING_HRV_MIN_SECONDS = 120  # 2-10 minute recordings; the walk-length activit
 MORNING_HRV_MAX_SECONDS = 600
 MORNING_HRV_MAX_MEAN_HR = 100  # seated rest; excludes a short morning jog
 MORNING_HRV_STABILISE_SECONDS = 60  # first minute discarded while HR settles
+MORNING_HRV_END_SECONDS = 10  # and the last seconds, when reaching for the watch disturbs the strap
 MORNING_HRV_MIN_ANALYSED_SECONDS = 60
 MORNING_HRV_MAX_PCT_CORRECTED = 5.0
 MORNING_HRV_WEEKLY_MIN_READINGS = 3
@@ -188,27 +189,81 @@ def _rr_activity_summaries(days: int) -> list[tuple[str, datetime, int, float]]:
     return sorted(out, key=lambda t: t[1])
 
 
+# Finding wrong beats at rest. Breathing alone swings a relaxed heart's
+# intervals by more than 10%, so correct_rr_artifacts below, whose limit was
+# chosen for exercise, threw out clean recordings with a high HRV. Lipponen &
+# Tarvainen (J Med Eng Technol 2019) scale the limit to how much this
+# recording varies from beat to beat, and look at the pattern: a missed, extra
+# or early beat makes a jump that turns straight back. Their constants, as
+# also used in NeuroKit2. In simulated readings with an RMSSD of 70-130 ms and
+# no wrong beats, the old rule kept none and this one at least 98%.
+BEAT_ALPHA, BEAT_C1, BEAT_C2 = 5.2, 0.13, 0.17
+BEAT_WINDOW, BEAT_MEDIAN_WINDOW = 91, 11
+# Not theirs: with many wrong beats the limits stretch to fit them, so a beat
+# this far from its neighbours always counts as wrong.
+BEAT_IMPOSSIBLE = 0.35
+
+
+def _around(values: list[float], i: int, window: int) -> list[float]:
+    return values[max(0, i - window // 2):i + window // 2 + 1]
+
+
+def _scaled(values: list[float]) -> list[float]:
+    """Each value over its limit: alpha x the quartile deviation nearby."""
+    size = [abs(v) for v in values]
+    out = []
+    for i, v in enumerate(values):
+        near = _around(size, i, BEAT_WINDOW)
+        q1, _, q3 = statistics.quantiles(near, n=4, method="inclusive") if len(near) > 1 else (0.0, 0.0, 0.0)
+        limit = BEAT_ALPHA * (q3 - q1) / 2
+        out.append(v / limit if limit else 0.0)
+    return out
+
+
+def find_wrong_beats(rr: list[float]) -> list[bool]:
+    """Which intervals of a resting recording aren't real heartbeats."""
+    n = len(rr)
+    if n < 3:
+        return [False] * n
+    steps = [b - a for a, b in zip(rr, rr[1:])]
+    d = _scaled([statistics.fmean(steps)] + steps)
+    medians = [statistics.median(_around(rr, i, BEAT_MEDIAN_WINDOW)) for i in range(n)]
+    off = _scaled([(v - m) * (2 if v < m else 1) for v, m in zip(rr, medians)])
+    padded = [0.0] + d + [0.0, 0.0]
+    wrong = []
+    for i, x in enumerate(d):
+        before, after, later = padded[i], padded[i + 2], padded[i + 3]
+        if x < 0:  # the same tests, mirrored
+            x, before, after, later = -x, -before, -after, -later
+        early = x > 1 and max(before, after) < -BEAT_C1 * x - BEAT_C2
+        turns_back = x > 1 and min(after, later) < -1
+        impossible = abs(rr[i] - medians[i]) > BEAT_IMPOSSIBLE * medians[i]
+        wrong.append(early or turns_back or abs(off[i]) > 3 or impossible)
+    return wrong
+
+
 def compute_morning_rmssd(rr: list[float]) -> tuple[Optional[float], float, float, Optional[str]]:
-    """RMSSD (ms) of a seated recording after dropping the first minute.
-    Returns (rmssd_ms or None, analysed seconds, pct corrected, skip reason)."""
+    """RMSSD (ms) of a seated recording without its first minute and last few
+    seconds, leaving out every difference that touches a wrong beat. Returns
+    (rmssd_ms or None, analysed seconds, pct wrong, skip reason)."""
+    end = sum(rr) - MORNING_HRV_END_SECONDS
     t = 0.0
-    start_idx = len(rr)
-    for i, v in enumerate(rr):
-        if t >= MORNING_HRV_STABILISE_SECONDS:
-            start_idx = i
-            break
+    seg = []
+    for v in rr:
+        if t >= MORNING_HRV_STABILISE_SECONDS and t + v <= end:
+            seg.append(v)
         t += v
-    corrected, flags, _ = correct_rr_artifacts(rr)
-    seg, seg_flags = corrected[start_idx:], flags[start_idx:]
+    wrong = find_wrong_beats(seg)
     analysed = sum(seg)
-    pct = round(100 * sum(seg_flags) / len(seg_flags), 2) if seg_flags else 0.0
+    pct = round(100 * sum(wrong) / len(wrong), 2) if wrong else 0.0
     if analysed < MORNING_HRV_MIN_ANALYSED_SECONDS or len(seg) < 3:
-        return None, analysed, pct, f"only {analysed:.0f} s after the first minute (< {MORNING_HRV_MIN_ANALYSED_SECONDS} s)"
+        return None, analysed, pct, (
+            f"only {analysed:.0f} s left without the first minute and last {MORNING_HRV_END_SECONDS} s "
+            f"(< {MORNING_HRV_MIN_ANALYSED_SECONDS} s)")
     if pct > MORNING_HRV_MAX_PCT_CORRECTED:
-        return None, analysed, pct, f"{pct}% beats corrected (> {MORNING_HRV_MAX_PCT_CORRECTED}%)"
-    diffs = [(b - a) * 1000 for a, b in zip(seg, seg[1:])]
-    rmssd = math.sqrt(sum(d * d for d in diffs) / len(diffs))
-    return rmssd, analysed, pct, None
+        return None, analysed, pct, f"{pct}% of beats misread (> {MORNING_HRV_MAX_PCT_CORRECTED}%)"
+    diffs = [(b - a) * 1000 for a, b, x, y in zip(seg, seg[1:], wrong, wrong[1:]) if not (x or y)]
+    return math.sqrt(sum(d * d for d in diffs) / len(diffs)), analysed, pct, None
 
 
 def collect_morning_hrv(days: int) -> list[MorningHrvReading]:
@@ -250,8 +305,9 @@ def get_health_morning_hrv(days: int = Query(30, ge=7, le=365, description="Look
     overnight wrist HRV. A recording counts when it starts 04:00-12:00 local,
     lasts 2-10 minutes and averages under 100 bpm; the first is used if
     there are several that day. The first minute is discarded while HR
-    settles; the rest is artifact-corrected and skipped if > 5% of beats
-    needed correction. Reports RMSSD (ms) and lnRMSSD per day over the last
+    settles, and the last 10 seconds. Misread beats are found with Lipponen &
+    Tarvainen's (2019) method and left out; the recording is skipped if they
+    are > 5%. Reports RMSSD (ms) and lnRMSSD per day over the last
     `days` days, plus the 7-day mean and 7-day CV (SD/mean x 100) of
     lnRMSSD - only when there are >= 3 readings in the last 7 days
     (weekly_sufficient; Plews et al. 2014 found ~3 a week enough). Missing
@@ -325,7 +381,7 @@ def _lookup_activity_selector(activity_id: str) -> Optional[str]:
 
 # R-R artifact correction. Missed or extra beats and
 # ectopics push DFA alpha1 and SampEn a long way even at ~1% prevalence, and
-# neither endpoint filtered them before. Correction happens at READ time so
+# neither endpoint filtered them before (morning HRV has its own rule, above). Correction happens at READ time so
 # the raw HRV_RR_Intervals stay untouched and the method can change later.
 # Method: compare each beat with the median of the surrounding 30 beats
 # (15 each side, the beat itself excluded); a beat more than 10% away is
