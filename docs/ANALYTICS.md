@@ -100,6 +100,31 @@ the size of a day's deviation is judged against ordinary day-to-day variation:
   ([Plews et al. 2013](https://doi.org/10.1123/ijspp.8.6.688)).
 - **Baseline deviation** needs 1.5 SD on two days running.
 
+## Weight goal
+
+`POST /health-weight-goal` and `GET /health-calories-burned` share the rules in
+`api/weight_goal.py`.
+
+- **What you burn** starts as the average of the watch's last 28 full days
+  (at least 14). Reviews find watches often well off on calories, Garmin
+  included ([Evenson et al. 2020](https://doi.org/10.1123/jmpb.2019-0035),
+  [Fuller et al. 2020](https://doi.org/10.2196/18694)), so the range is wide.
+  Without a watch it's the Mifflin-St Jeor resting rate
+  ([Frankenfield 2013](https://doi.org/10.1016/j.clnu.2013.03.022)) times an
+  activity level.
+- **Your own data corrects it** once weigh-ins (12+) and complete food days
+  (14+) cover the same 28 days or more: calories eaten minus what the weight
+  trend says was stored. Shorter stretches are too noisy
+  ([Hall & Chow 2011](https://doi.org/10.3945/ajcn.111.014399)). If the food
+  logged is less than resting calories, it isn't used.
+- **Rates** are 0.25-0.5% of body weight a week to gain ([Iraki et al. 2019](https://doi.org/10.3390/sports7070154),
+  [Helms et al. 2023](https://doi.org/10.1186/s40798-023-00651-y)) and up to 0.7% to lose ([Garthe et al. 2011](https://doi.org/10.1123/ijsnem.21.2.97)).
+- **Protein** is 1.6 g/kg with strength training ([Morton et al. 2018](https://doi.org/10.1136/bjsports-2017-097608)), 0.8 g/kg
+  without.
+- **It refuses** a goal to lose from or to a BMI under 18.5, and anyone under
+  19. A loss target never goes under resting calories, or 1,500 kcal (male) or
+  1,200 kcal (female).
+
 ## Endpoints
 
 | Endpoint | What it answers |
@@ -116,6 +141,10 @@ the size of a day's deviation is judged against ordinary day-to-day variation:
 | `GET /health-sleep-regularity` | Consistency of sleep onset and wake times (SD in minutes), from intraday sleep stages |
 | `GET /health-circadian-rhythm` | Interdaily Stability, Intradaily Variability and Relative Amplitude from 15-minute step data (Van Someren et al. 1999) |
 | `GET /health-body-battery-cycle` | Overnight Body Battery charge rate vs daytime drain rate |
+| `GET /health-body-battery-now` | The newest synced Body Battery level and its time |
+| `GET /health-sleep-night` | The latest night in detail: score, stages in order, and Garmin's rating of each part of the score if the optional extractor stored it |
+| `GET /health-calories-burned` | Calories burned on each of the last 7 days and today so far, against your average over 28 full days |
+| `POST /health-weight-goal` | Daily calories and protein to gain, maintain or lose, with likely ranges. Stores nothing |
 | `GET /health-threshold-count` | On how many days a metric met your own threshold (e.g. "resting HR at most 55") |
 | `GET /health-active-rest-comparison` | An outcome (e.g. sleep score) on more-active vs less-active days, with an optional next-day lag |
 | `GET /health-lifestyle-effects` | For each Garmin Connect lifestyle-journal behaviour (alcohol, caffeine, fasting, ...), next-night sleep score, HRV and resting HR after "yes" days vs "no" days. Unlogged days count in neither group; thin groups are reported as not analyzable or low-confidence, and results are corrected for how many behaviours you log |
@@ -129,7 +158,7 @@ the size of a day's deviation is judged against ordinary day-to-day variation:
 | `POST /heart-vitals` | Log a home blood-pressure reading (sitting or standing). If a reading of the other posture was logged within 15 minutes, also returns the orthostatic check: a drop of 20+ mmHg systolic or 10+ mmHg diastolic on standing (Freeman et al. 2011), and separately whether pulse rose 30+ bpm |
 | `GET /heart-vitals-history` | Logged readings with their AHA/ACC category, and the category of the mean per posture (home-monitoring guidance judges the mean of several readings, not one) |
 | `DELETE /heart-vitals/last`, `DELETE /heart-vitals/last-pair` | Remove a mistaken reading, or the last sitting + standing pair (only readings within 15 minutes of each other count as a pair; otherwise just the newest is removed) |
-| `GET /health-morning-hrv` | lnRMSSD from short seated chest-strap recordings each morning (without the first minute and last 10 seconds; misread beats are found with Lipponen & Tarvainen 2019 and left out, and a recording with more than 5% is skipped), with the 7-day mean and CV once there are 3+ readings that week (Plews et al. 2014). Needs the R-R extractor |
+| `GET /health-morning-hrv` | lnRMSSD from short seated chest-strap recordings each morning (without the first minute and last 10 seconds; misread beats are found with [Lipponen & Tarvainen 2019](https://doi.org/10.1080/03091902.2019.1640306) and left out, and a recording with more than 5% is skipped), with the 7-day mean and CV once there are 3+ readings that week (Plews et al. 2014). Needs the R-R extractor |
 | `GET /health-sample-entropy` | Sample Entropy (Richman & Moorman 2000) of an activity's artifact-corrected R-R intervals. Needs the R-R extractor |
 | `GET /health-dfa-alpha1` | DFA alpha1 over the whole activity and in rolling 2-minute windows, with the first sustained crossing of 0.75 as a personal aerobic-threshold estimate. Needs the R-R extractor |
 | `GET /health-metrics/available` | Every metric name and its source measurement |

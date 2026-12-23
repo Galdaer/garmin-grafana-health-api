@@ -201,3 +201,41 @@ def test_unknown_notes_are_left_alone(client, written, note_id, status):
     assert client.patch(f"/annotation/{note_id}", json={"text": "x"}).status_code == status
     assert client.delete(f"/annotation/{note_id}").status_code == status
     assert written == []
+
+
+GOAL = {"kind": "gain", "rate_pct_per_week": 0.25, "sex": "female", "birth_year": 1990, "height": 170, "strength_training": True}
+
+
+def _weighed(kg, days_ago=0):
+    return [{"date": (api.local_today() - timedelta(days=days_ago)).isoformat(), "weight": kg}]
+
+
+def test_weight_goal_in_metric_and_imperial_agree(client, written):
+    metric = client.post("/health-weight-goal", json={**GOAL, "weigh_ins": _weighed(65)})
+    imperial = client.post("/health-weight-goal", json={
+        **GOAL, "units": "imperial", "height": 170 / 2.54, "weigh_ins": _weighed(65 / 0.45359237)})
+    assert metric.status_code == imperial.status_code == 200, metric.text + imperial.text
+    a, b = metric.json(), imperial.json()
+    assert (a["weight"], b["weight"]) == (65.0, 143.3) and a["healthy_from"] == pytest.approx(53.5, abs=0.5)
+    assert a["calories"] == b["calories"] and a["protein_g"] == b["protein_g"] == 104
+    assert a["burn_low"] < a["burn"] < a["calories"] and a["weight_per_week"] == 0.16
+    assert not written  # nothing is stored
+
+
+@pytest.mark.parametrize("change, said", [
+    ({"kind": "lose", "rate_pct_per_week": 0.5, "weigh_ins": _weighed(50)}, "already at or under a healthy weight"),
+    ({"kind": "lose", "rate_pct_per_week": 0.5, "weigh_ins": _weighed(50, 90)}, "already at or under a healthy weight"),
+    ({"kind": "lose", "rate_pct_per_week": 0.5, "target_weight": 45, "weigh_ins": _weighed(70)}, "at least 53.5 kg"),
+    ({"rate_pct_per_week": 2, "weigh_ins": _weighed(65)}, "rate must be one of"),
+    ({"birth_year": api.local_today().year - 15, "weigh_ins": _weighed(65)}, "adults 19 and over"),
+    ({"weigh_ins": _weighed(6)}, "Check `units`"),
+    ({"resting_kcal": 20, "weigh_ins": _weighed(65)}, "resting_kcal"),
+])
+def test_weight_goal_refuses(client, change, said):
+    response = client.post("/health-weight-goal", json={**GOAL, **change})
+    assert response.status_code == 422 and said in response.text
+
+
+def test_weight_goal_without_a_recent_weight(client):
+    got = client.post("/health-weight-goal", json={**GOAL, "weigh_ins": []}).json()
+    assert got["status"] == "needs_weight" and got["calories"] is None

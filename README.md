@@ -12,7 +12,8 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 ## What you get
 
-- **24 read-only analysis endpoints**: trends, outliers, correlations (with day lags), lifestyle-journal effects (does alcohol or caffeine change your next night?), before-vs-during comparisons for a noted period (did the holiday change anything?), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery charge vs drain, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **27 read-only analysis endpoints**: trends, outliers, correlations (with day lags), lifestyle-journal effects (does alcohol or caffeine change your next night?), before-vs-during comparisons for a noted period (did the holiday change anything?), readiness, baseline deviation, multi-signal drift, weekend patterns, sleep regularity, circadian rhythm, Body Battery now and charge vs drain, last night's sleep in detail, calories burned vs your usual, heart rate recovery and more. See [docs/ANALYTICS.md](docs/ANALYTICS.md).
+- **A weight goal** (gain, maintain or lose): daily calories and protein from published rules, starting from what your watch says you burn and corrected by your own weigh-ins and food once there are enough, always with a likely range. See [Setting a weight goal](#setting-a-weight-goal).
 - **Home blood-pressure logging** with AHA/ACC categories and a sit-then-stand orthostatic check. Logged readings become metrics like any other (`bp_systolic_sitting`, ...).
 - **Chest-strap HRV**, if you record with an ECG strap such as the Garmin HRM-200: morning lnRMSSD (which then feeds readiness), Sample Entropy and DFA alpha1 from beat-to-beat R-R intervals. An optional extractor fetches those, since garmin-grafana doesn't store them.
 - **A printable data summary** (markdown, or PDF via an optional [Gotenberg](https://gotenberg.dev) service) with a daily table, trend summary and methodology notes.
@@ -32,7 +33,7 @@ Stat Check reads health data you already collect at home. Today that means weara
 
 1. Clone this repository next to your garmin-grafana folder.
 2. Copy `.env.example` to `.env` and fill in the database settings from your garmin-grafana `compose.yml` (the `INFLUXDB_*` ones, or `DATABASE_BACKEND=postgres` and the `POSTGRES_*` ones), your time zone, and the name of garmin-grafana's Docker network (usually `<folder-name>_default`; check with `docker network ls`).
-3. Start the API. This pulls the published image (amd64 or arm64); pin a release with `STAT_CHECK_VERSION=0.4.0` in `.env`.
+3. Start the API. This pulls the published image (amd64 or arm64); pin a release with `STAT_CHECK_VERSION=0.5.0` in `.env`.
 
    ```bash
    docker compose pull health-api
@@ -63,6 +64,23 @@ garmin-grafana stores each activity's smoothed heart rate, not the beat-to-beat 
 
 It mounts the tokens read-only and never refreshes them, so it can't interfere with garmin-grafana's login: when the token is about to expire it waits for garmin-grafana to refresh it. Each activity is downloaded once; wrist-only recordings are noted in `HRV_RR_Checked` and skipped after that. For a morning HRV reading, record a 3-5 minute seated activity with the strap soon after waking, about three mornings a week.
 
+### Sleep score ratings (optional)
+
+`/health-sleep-night` shows last night's score and stages from what garmin-grafana already stores. Garmin also rates each part of the score (time asleep, deep, REM, stress, wake-ups, restlessness) and says how much sleep you needed. The service above fetches those too, one request per new night, into `SleepScoreParts`. You don't need a chest strap for it: start the same `chest-strap` profile. `SLEEP_PARTS_INTERVAL_MINUTES=0` turns it off.
+
+### Setting a weight goal
+
+`POST /health-weight-goal` answers with daily calories and protein. Nothing is stored; it's a POST so your details stay out of the URL.
+
+```bash
+curl -X POST http://localhost:8011/health-weight-goal -H 'Content-Type: application/json' \
+  -d '{"kind": "gain", "rate_pct_per_week": 0.25, "sex": "female", "birth_year": 1990, "height": 170, "strength_training": true}'
+```
+
+It uses kilograms and centimetres, or pounds and inches with `"units": "imperial"`. Weigh-ins come from Garmin Connect if you have a scale there; otherwise send your own as `"weigh_ins": [{"date": "2026-12-20", "weight": 65.2}]`. Send complete days of eating as `"food_days": [{"date": "2026-12-20", "kcal": 2300}]` and, after about four weeks of both, your own results correct the estimate. The rules and studies behind it are in [docs/ANALYTICS.md](docs/ANALYTICS.md#weight-goal).
+
+It's for healthy adults. It won't set a goal to lose weight from or to an underweight BMI, and it isn't for pregnancy, eating disorders or any condition that changes what you should eat.
+
 ### Configuration
 
 | Variable | Default | Purpose |
@@ -78,7 +96,7 @@ It mounts the tokens read-only and never refreshes them, so it can't interfere w
 | `HEALTH_METRICS_TZ` | `UTC` | IANA time zone used to group days |
 | `HEALTH_API_KEY` | empty | When set, every request except `/health` needs this key |
 | `GOTENBERG_URL` | empty | Enables `/health-data-summary-pdf` |
-| `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.4.0` |
+| `STAT_CHECK_VERSION` | `latest` | Image tag the compose file pulls, e.g. `0.5.0` |
 | `GARMIN_TOKENS_PATH` | `../garmin-grafana/garminconnect-tokens` | R-R extractor: garmin-grafana's token folder (mounted read-only) |
 | `RR_EXTRACT_INTERVAL_MINUTES` | `30` | R-R extractor: how often to look for new activities; `0` = only on `POST /extract-rr/{id}` |
 | `RR_EXTRACT_LOOKBACK_DAYS` / `RR_EXTRACT_RETRY_HOURS` | `7` / `6` | R-R extractor: how far back to look, and when to retry a failed download |

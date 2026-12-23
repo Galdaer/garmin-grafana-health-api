@@ -14,7 +14,7 @@ import db
 API_KEY = os.environ.get("HEALTH_API_KEY", "").strip()
 app = FastAPI(
     title="Stat Check",
-    version="0.4.0",
+    version="0.5.0",
     description=(
         "Personal-baseline wellness analytics over the database written by garmin-grafana. "
         "Not a medical device; does not diagnose, treat or predict any condition."

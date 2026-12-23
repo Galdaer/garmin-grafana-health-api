@@ -66,7 +66,8 @@ def calls(now):
 
     for path in ("/health", "/health-metrics/available", "/health-summary", "/health-readiness", "/health-drift",
                  "/health-baseline-deviation", "/health-lifestyle-effects", "/health-sleep-regularity",
-                 "/health-circadian-rhythm", "/health-body-battery-cycle", "/health-was-active-recently",
+                 "/health-circadian-rhythm", "/health-body-battery-cycle", "/health-body-battery-now",
+                 "/health-sleep-night", "/health-calories-burned", "/health-was-active-recently",
                  "/health-heart-rate-recovery", "/health-morning-hrv", "/health-sample-entropy", "/health-dfa-alpha1",
                  "/heart-vitals-history", "/annotations", "/health-data-summary"):
         yield "GET", path, None, None
@@ -83,6 +84,10 @@ def calls(now):
     yield "GET", "/health-period-comparison", {"start_date": day(24), "end_date": day(18)}, None
     yield "GET", "/health-heart-rate-recovery", {"activity_id": "9001"}, None
     yield "GET", "/health-heart-rate-recovery", {"activity_id": "nope"}, None
+
+    goal = {"kind": "lose", "rate_pct_per_week": 0.5, "sex": "male", "birth_year": 1988, "height": 180}
+    yield "POST", "/health-weight-goal", None, goal  # with Garmin's own weigh-ins
+    yield "POST", "/health-weight-goal", None, {**goal, "food_days": [{"date": day(i), "kcal": 2200 + i % 3 * 100} for i in range(1, 41)]}
 
     yield "DELETE", "/heart-vitals/last", {"posture": "standing"}, None
     yield "GET", "/heart-vitals-history", {"days": 30}, None

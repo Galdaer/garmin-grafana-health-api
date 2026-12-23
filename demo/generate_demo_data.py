@@ -5,6 +5,7 @@ be tried without a Garmin account. Nothing here is anyone's real data.
 The data has a story the analyses can find:
   - resting heart rate improves slowly (about 55 to 51 bpm over 90 days)
   - a travel week 18-24 days ago: resting HR up, HRV down, sleep worse
+  - weight falls slowly (about 82 to 80 kg), weighed most mornings
   - more active days are followed by better sleep scores
   - a Garmin Connect lifestyle journal, logged on most days: nights after
     alcohol have lower sleep scores and HRV and a higher resting HR the next
@@ -47,6 +48,7 @@ def build(tz_name, seed=7):
     # The journal draws from its own random stream, so it doesn't shift the
     # other random draws; only nights after alcohol change.
     journal_rng = random.Random(seed + 1000)
+    scale_rng = random.Random(seed + 2000)
     prev_drank = False
     tz = ZoneInfo(tz_name)
     today = datetime.now(tz).date()
@@ -83,6 +85,7 @@ def build(tz_name, seed=7):
             "totalSteps": steps,
             "totalDistanceMeters": int(steps * 0.78),
             "activeKilocalories": round(steps * 0.045 + rng.gauss(0, 40), 1),
+            "bmrKilocalories": round(1790.0 * (datetime.now(tz) - midnight).total_seconds() / 86400, 1) if days_ago == 0 else 1790.0,
             "restStressPercentage": round(max(5.0, stress), 2),
             "bodyBatteryHighestValue": min(100, int(score * 0.9 + rng.gauss(10, 5))),
             "bodyBatteryLowestValue": int(max(5, rng.gauss(22, 7))),
@@ -108,7 +111,7 @@ def build(tz_name, seed=7):
             stage = 0 if cycle < 20 else 1 if cycle < 60 else 2
             if rng.random() < 0.03:
                 stage = 3
-            lines.append(line("SleepIntraday", {"SleepStageLevel": float(stage)}, minute))
+            lines.append(line("SleepIntraday", {"SleepStageLevel": float(stage), "SleepStageSeconds": 60}, minute))
             minute += timedelta(minutes=1)
 
         # Steps in 15-minute buckets, mostly between 7 a.m. and 9 p.m.
@@ -133,6 +136,12 @@ def build(tz_name, seed=7):
             utc_midnight = datetime.combine(day, datetime.min.time(), timezone.utc)
             lines.append(line("VO2_Max", {"VO2_max_value": round(45.0 + 2 * progress, 1)}, utc_midnight))
         prev_steps = steps
+
+        # Garmin Connect's weigh-ins, in grams.
+        weighed = scale_rng.random() < 0.7
+        grams = round((82 - 2 * progress + scale_rng.gauss(0, 0.4)) * 1000)
+        if weighed and wake + timedelta(minutes=15) <= datetime.now(tz):
+            lines.append(line("BodyComposition", {"weight": float(grams)}, wake + timedelta(minutes=15)))
 
         # Today's journal (most days logged; unlogged days have no points).
         logged = journal_rng.random() < 0.85

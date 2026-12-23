@@ -1,7 +1,9 @@
-"""Sleep timing, the daily activity rhythm and the Body Battery cycle."""
+"""Sleep timing and last night's detail, the daily activity rhythm and Body
+Battery."""
 
+import json
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
@@ -405,4 +407,87 @@ def get_health_body_battery_cycle(
         mean_daytime_drain_rate=round(mean_drain, 2),
         charge_to_drain_ratio=ratio,
         interpretation=interpretation,
+    )
+
+
+class BodyBatteryNowResponse(BaseModel):
+    value: float
+    at: str  # local time of the reading
+
+
+@app.get("/health-body-battery-now", response_model=BodyBatteryNowResponse)
+def get_health_body_battery_now():
+    """The newest synced Body Battery reading and when it was taken. The daily
+    metrics hold the level at waking and the day's high and low, never the
+    current one. As fresh as the watch's last sync; 404s after 2 days."""
+    points = db.series("BodyBatteryIntraday", "BodyBatteryLevel", since=timedelta(days=2), descending=True, limit=1)
+    if not points:
+        raise HTTPException(status_code=404, detail="No Body Battery readings in the last 2 days.")
+    at, level = points[0]
+    return BodyBatteryNowResponse(value=level, at=at.astimezone(ZoneInfo(data.LOCAL_TZ)).isoformat())
+
+
+SLEEP_STAGES = {0: "deep", 1: "light", 2: "rem", 3: "awake"}
+SLEEP_NIGHT_FIELDS = ["sleepScore", "sleepTimeSeconds", "deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds"]
+# Asked for one by one: on PostgreSQL a column garmin-grafana never had a
+# value for doesn't exist, and naming it would empty the whole answer.
+SLEEP_NIGHT_OPTIONAL_FIELDS = ["awakeSleepSeconds", "awakeCount", "restlessMomentsCount", "avgSleepStress"]
+
+
+class SleepStage(BaseModel):
+    at: str
+    stage: str  # deep, light, rem or awake
+    seconds: float
+
+
+class SleepNightResponse(BaseModel):
+    date: str  # local date of waking
+    start: str
+    end: str
+    sleepScore: float
+    sleepTimeSeconds: Optional[float] = None
+    deepSleepSeconds: Optional[float] = None
+    lightSleepSeconds: Optional[float] = None
+    remSleepSeconds: Optional[float] = None
+    awakeSleepSeconds: Optional[float] = None
+    awakeCount: Optional[float] = None
+    restlessMomentsCount: Optional[float] = None
+    avgSleepStress: Optional[float] = None
+    stages: list[SleepStage]
+    garmin: Optional[dict] = None  # {"rating", "parts": [{"key", "rating", "value", "low", "high"}], "need_minutes"}
+
+
+@app.get("/health-sleep-night", response_model=SleepNightResponse)
+def get_health_sleep_night():
+    """The latest night in detail: its score, time in each stage, the stages in
+    order, and in `garmin` Garmin's own rating of each part of the score with
+    its ideal range, and the sleep Garmin says was needed. `garmin` is null
+    unless the optional extractor (sleep_scores.py) has stored the ratings.
+    Wrist-sensor sleep stages are estimates. 404s without a scored night in
+    the last 3 days."""
+    rows = [r for r in db.select_rows("SleepSummary", SLEEP_NIGHT_FIELDS, since=timedelta(days=3))
+            if r["sleepScore"] is not None]
+    if not rows:
+        raise HTTPException(status_code=404, detail="No sleep recorded in the last 3 days.")
+    # A night can have several rows, each more complete than the one before.
+    row = max(rows, key=lambda r: r["time_ns"])
+    for name in SLEEP_NIGHT_OPTIONAL_FIELDS:
+        found = db.select_rows("SleepSummary", [name], start_ns=row["time_ns"], end_ns=row["time_ns"])
+        row[name] = next((r[name] for r in found if r[name] is not None), None)
+    zone = ZoneInfo(data.LOCAL_TZ)
+    end = datetime.fromtimestamp(row["time_ns"] / 1e9, tz=timezone.utc)
+    start = end - timedelta(seconds=(row["sleepTimeSeconds"] or 0) + (row["awakeSleepSeconds"] or 0))
+    day = end.astimezone(zone).date().isoformat()
+    stages = db.select_rows("SleepIntraday", ["SleepStageLevel", "SleepStageSeconds"],
+                            start_ns=int((start.timestamp() - 120) * 1e9), end_ns=row["time_ns"])
+    midnight = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+    parts = [p["parts"] for p in db.select_rows("SleepScoreParts", ["parts"], start_ns=midnight, end_ns=midnight)
+             if p["parts"]]
+    return SleepNightResponse(
+        date=day, start=start.astimezone(zone).isoformat(), end=end.astimezone(zone).isoformat(),
+        **{name: row[name] for name in SLEEP_NIGHT_FIELDS + SLEEP_NIGHT_OPTIONAL_FIELDS},
+        stages=[SleepStage(at=datetime.fromtimestamp(s["time_ns"] / 1e9, tz=timezone.utc).astimezone(zone).isoformat(),
+                           stage=SLEEP_STAGES[int(s["SleepStageLevel"])], seconds=s["SleepStageSeconds"])
+                for s in stages if s["SleepStageSeconds"] and s["SleepStageLevel"] in SLEEP_STAGES],
+        garmin=json.loads(parts[-1]) if parts else None,
     )
