@@ -26,7 +26,7 @@ DATA_SUMMARY_METRICS = [
     ("sleepTimeSeconds", "Sleep Duration", "sec"),
     ("sleepScore", "Sleep Score", ""),
     ("avgOvernightHrv", "Overnight HRV", "ms"),
-    ("restStressPercentage", "Rest Stress", "%"),
+    ("restStressPercentage", "Calm Time (higher is better)", "%"),
     ("bodyBatteryAtWakeTime", "Body Battery at Wake", ""),
     ("bodyBatteryLowestValue", "Body Battery Daily Low", ""),
     ("VO2_max_value", "VO2 Max", "mL/kg/min"),
