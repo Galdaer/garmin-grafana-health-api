@@ -120,10 +120,10 @@ class TestHealthTrendSWC:
     """Direct calls to the endpoint function with query_daily
     monkeypatched - FastAPI Query defaults are bypassed by explicit args."""
 
-    def _patch(self, monkeypatch, current_values, previous_values):
-        """The two windows back to back, ending today."""
+    def _patch(self, monkeypatch, current_values, previous_values, end_days_ago=0):
+        """The two windows back to back, ending today unless told otherwise."""
         values = list(previous_values) + list(current_values)
-        points = _points(list(zip(_recent_dates(len(values)), values)))
+        points = _points(list(zip(_recent_dates(len(values), end_days_ago), values)))
         monkeypatch.setattr(api.data, "query_daily", lambda metric, measurement, days, offset_days=0: points)
 
     def test_hrv_log_transform_reports_raw_units_swc(self, monkeypatch):
@@ -144,7 +144,7 @@ class TestHealthTrendSWC:
         # Real restStressPercentage baseline: a -8.9% change in a metric this
         # noisy must not be called a decrease.
         previous = [33.45, 19.42, 26.98, 35.48, 34.03, 32.69, 65.4]
-        self._patch(monkeypatch, [32.21] * 7, previous)
+        self._patch(monkeypatch, [32.21] * 7, previous, end_days_ago=1)
         t = api.get_health_trend(metric="restStressPercentage", period_days=7)
         assert t.smallest_worthwhile_change == pytest.approx(7.1858, abs=1e-4)
         assert t.direction == "inconclusive"
@@ -168,6 +168,32 @@ class TestHealthTrendSWC:
             assert t.current_period.endswith(_recent_dates(1, end_days_ago=1)[0])
             assert (t.current_point_count, t.previous_point_count) == (7, 7)
             assert t.current_mean > 8000
+
+    def test_unfinished_calm_share_and_battery_low_are_left_out(self, monkeypatch):
+        # Garmin's restStressPercentage is the calm share of the day so far:
+        # an hour after midnight it read 94.74 against a usual 19.
+        full = [19.0 + (i % 5) for i in range(29)]
+        pts = _points(list(zip(_recent_dates(30), full + [94.74])))
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: pts)
+        for metric in ("restStressPercentage", "bodyBatteryLowestValue"):
+            r = api.get_health_outliers(metric=metric, days=30)
+            assert (r.outliers, r.point_count) == ([], 29)
+
+    def test_finished_day_can_still_be_an_outlier(self, monkeypatch):
+        full = [19.0 + (i % 5) for i in range(28)] + [94.74]
+        dates = _recent_dates(29, end_days_ago=1)
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: _points(list(zip(dates, full))))
+        r = api.get_health_outliers(metric="restStressPercentage", days=30)
+        assert [o.date for o in r.outliers] == [dates[-1]]
+
+    def test_threshold_count_waits_for_the_day_to_end(self, monkeypatch):
+        # Unlike steps, the calm share can fall back below the threshold.
+        pts = _points(list(zip(_recent_dates(3), [20.0, 60.0, 95.0])))
+        monkeypatch.setattr(api.data, "query_daily", lambda m, meas, days, offset_days=0: pts)
+        r = api.get_health_threshold_count(metric="restStressPercentage", days=3, threshold=50, direction="at_least")
+        assert (r.point_count, r.days_meeting_threshold) == (2, 1)
+        r = api.get_health_threshold_count(metric="totalSteps", days=3, threshold=50, direction="at_least")
+        assert (r.point_count, r.days_meeting_threshold) == (3, 2)
 
     def test_vo2_max_uses_fixed_thresholds(self, monkeypatch):
         self._patch(monkeypatch, [43.0] * 28, [42.7])
@@ -203,7 +229,7 @@ class TestHealthTrendSWC:
 
 class TestHealthOutliersEndpoint:
     def _patch(self, monkeypatch, values):
-        points = _points([(d, v) for d, v in zip(_recent_dates(len(values)), values)])
+        points = _points([(d, v) for d, v in zip(_recent_dates(len(values), end_days_ago=1), values)])
 
         def fake_query(metric, measurement, days, offset_days=0):
             return points

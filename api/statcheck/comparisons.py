@@ -13,7 +13,7 @@ import db
 import stats
 
 from . import data
-from .data import MEASUREMENT_BY_METRIC, MetricName, PARTIAL_TODAY_METRICS, complete_days, local_date, local_today
+from .data import MEASUREMENT_BY_METRIC, MetricName, PARTIAL_TODAY_METRICS, RUNNING_TOTAL_METRICS, complete_days, local_date, local_today
 from .trends import compare_metric_days
 from .web import app
 
@@ -62,9 +62,10 @@ def get_health_threshold_count(
     if not points:
         raise HTTPException(status_code=404, detail=f"No data found for {metric} in the last {days} days.")
 
-    if metric in PARTIAL_TODAY_METRICS and points[-1].date == local_today().isoformat() and points[-1].value <= threshold:
-        # Today's running total can still pass the threshold, so it's
-        # undecided. Once past it, today counts like any other day.
+    passed_for_good = metric in RUNNING_TOTAL_METRICS and points[-1].value > threshold
+    if metric in PARTIAL_TODAY_METRICS and points[-1].date == local_today().isoformat() and not passed_for_good:
+        # Today can still change sides, so it's undecided. A running total
+        # that is past the threshold stays past it, so it counts already.
         points = points[:-1]
         if not points:
             raise HTTPException(status_code=404, detail=f"No complete days found for {metric} in the last {days} days.")

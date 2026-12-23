@@ -214,7 +214,12 @@ def query_daily(
 # drop every morning. Anything that compares days leaves today out for these.
 # Overnight metrics (sleep score, HRV, respiration, RHR) dated today are
 # already complete, so they keep today.
-PARTIAL_TODAY_METRICS = {"totalSteps", "totalDistanceMeters", "activeKilocalories"}
+RUNNING_TOTAL_METRICS = {"totalSteps", "totalDistanceMeters", "activeKilocalories"}
+
+# Not totals, but not final until midnight either. restStressPercentage is
+# the share of the day so far spent at rest (higher is calmer): just after
+# midnight it is near 100%, against a usual 10-50% for a full day.
+PARTIAL_TODAY_METRICS = RUNNING_TOTAL_METRICS | {"restStressPercentage", "bodyBatteryLowestValue"}
 
 
 def complete_days(metric: str, points: list[DailyPoint]) -> list[DailyPoint]:

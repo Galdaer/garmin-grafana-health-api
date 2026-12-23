@@ -17,7 +17,10 @@ Full request and response schemas are in the live OpenAPI docs at
 - **Change, no change, or can't tell.** Comparisons of two sets of days answer
   one of three things. See [How changes are judged](#how-changes-are-judged).
 - **Unfinished days.** Steps, distance and active calories grow until
-  midnight, so today is left out wherever days are compared or averaged.
+  midnight, so today is left out wherever days are compared or averaged. The
+  same goes for the share of the day spent at rest (`restStressPercentage`:
+  higher is calmer, and near 100% just after midnight) and the day's lowest
+  Body Battery.
 - **HRV on a log scale.** Overnight HRV is analysed as ln(HRV), as in most
   sport-science HRV work (Plews et al. 2013).
 - **Robust outliers.** Outliers use the modified z-score (median and MAD,
